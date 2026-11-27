@@ -1,0 +1,198 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+
+. /lib/functions.sh
+
+LINE="$1"
+[ -n "$LINE" ] || exit 2
+
+READY_ATTEMPTS=30
+READY_INTERVAL=1
+RETRY_INTERVAL=5
+CHILD=
+ACTIVE_CONTROL_DEVICE=
+SETTINGS_APPLIED=0
+
+log() {
+	logger -t "airoha-pond" "line=$LINE: $*" 2>/dev/null ||
+		echo "airoha-pond: line=$LINE: $*" >&2
+}
+
+find_omci_device() {
+	local section="$1" linked_line
+	config_get linked_line "$section" line
+	[ "$linked_line" = "$LINE" ] || return 0
+	config_get OMCI_DEVICE "$section" device
+}
+
+find_oam_device() {
+	local section="$1" linked_line
+	config_get linked_line "$section" line
+	[ "$linked_line" = "$LINE" ] || return 0
+	config_get OAM_DEVICE "$section" device
+}
+
+load_line_config() {
+	DEVICE=
+	MODE=
+	SERIAL=
+	REGISTRATION=
+	MAC=
+	OMCI_DEVICE=
+	OAM_DEVICE=
+
+	config_load pon
+	config_get DEVICE "$LINE" device
+	config_get MODE "$LINE" mode
+	config_get MAC "$LINE" macaddr
+	config_get SERIAL "$LINE" serial_number
+	config_get REGISTRATION "$LINE" registration_id
+	config_foreach find_omci_device omci
+	config_foreach find_oam_device oam
+
+	[ -n "$DEVICE" ] || {
+		log "xpon section has no device"
+		return 1
+	}
+	[ -n "$MAC" ] || MAC=default
+	[ -n "$SERIAL" ] || SERIAL=default
+	[ -n "$REGISTRATION" ] || REGISTRATION=default
+	return 0
+}
+
+wait_for_pon_device() {
+	local attempt=0
+	while [ "$attempt" -lt "$READY_ATTEMPTS" ]; do
+		[ -e "/sys/class/net/$DEVICE/xpon/serial_number" ] && return 0
+		attempt=$((attempt + 1))
+		sleep "$READY_INTERVAL"
+	done
+	SETTINGS_APPLIED=0
+	return 1
+}
+
+wait_for_control_device() {
+	local attempt=0
+	while [ "$attempt" -lt "$READY_ATTEMPTS" ]; do
+		ip link show dev "$CONTROL_DEVICE" >/dev/null 2>&1 && return 0
+		attempt=$((attempt + 1))
+		sleep "$READY_INTERVAL"
+	done
+	return 1
+}
+
+reconcile_line() {
+	local output configured_mode protocol other_device
+
+	wait_for_pon_device || {
+		log "PON device $DEVICE is unavailable; retrying"
+		return 1
+	}
+
+	output=$(/usr/sbin/ponctl --device "$DEVICE" mode show) || {
+		log "cannot read effective driver mode"
+		return 1
+	}
+	configured_mode=$(printf '%s\n' "$output" | sed -n 's/^configured=//p')
+	if [ -n "$MODE" ] && [ "$MODE" != "$configured_mode" ]; then
+		/usr/sbin/ponctl --device "$DEVICE" mode set "$MODE" || {
+			log "cannot apply configured mode"
+			return 1
+		}
+		output=$(/usr/sbin/ponctl --device "$DEVICE" mode show) || {
+			log "cannot read mode after applying configured mode"
+			return 1
+		}
+		configured_mode=$(printf '%s\n' "$output" | sed -n 's/^configured=//p')
+	fi
+	case "$configured_mode" in
+		gpon|xgpon|xgspon) protocol=omci ;;
+		epon-1g|epon-10g-1g|epon-10g-10g) protocol=oam ;;
+		*)
+			log "driver returned an unsupported effective mode"
+			return 1
+			;;
+	esac
+	if [ -n "$MODE" ] && [ "$MODE" != "$configured_mode" ]; then
+		log "effective driver mode differs from configured mode"
+		return 1
+	fi
+	if [ "$SETTINGS_APPLIED" -eq 0 ]; then
+		/usr/sbin/ponctl --device "$DEVICE" mac set "$MAC" || {
+			log "cannot apply configured MAC; stop the line before changing it"
+			return 1
+		}
+		/usr/sbin/ponctl --device "$DEVICE" identity set \
+			--serial "$SERIAL" --registration-id "$REGISTRATION" >/dev/null || {
+			log "cannot apply configured identity"
+			return 1
+		}
+		SETTINGS_APPLIED=1
+	fi
+
+	case "$protocol" in
+		omci)
+			CONTROL_DEVICE="$OMCI_DEVICE"
+			other_device="$OAM_DEVICE"
+			;;
+		oam)
+			CONTROL_DEVICE="$OAM_DEVICE"
+			other_device="$OMCI_DEVICE"
+			;;
+	esac
+	[ -n "$CONTROL_DEVICE" ] || {
+		log "$protocol control device is not configured"
+		return 1
+	}
+	wait_for_control_device || {
+		log "$protocol control device $CONTROL_DEVICE is unavailable; retrying"
+		return 1
+	}
+
+	if [ -n "$other_device" ] && ip link show dev "$other_device" >/dev/null 2>&1; then
+		ip link set "$other_device" down || {
+			log "cannot stop stale control device $other_device"
+			return 1
+		}
+	fi
+	ACTIVE_CONTROL_DEVICE="$CONTROL_DEVICE"
+	ip link set "$CONTROL_DEVICE" up || {
+		log "cannot bring up control device $CONTROL_DEVICE"
+		return 1
+	}
+	EFFECTIVE_MODE="$configured_mode"
+	return 0
+}
+
+cleanup_line() {
+	[ -z "$ACTIVE_CONTROL_DEVICE" ] ||
+		ip link set "$ACTIVE_CONTROL_DEVICE" down 2>/dev/null
+	ACTIVE_CONTROL_DEVICE=
+	rm -f "/var/run/airoha-pond.$LINE.sock"
+}
+
+terminate() {
+	trap - TERM INT
+	if [ -n "$CHILD" ]; then
+		kill "$CHILD" 2>/dev/null
+		wait "$CHILD" 2>/dev/null
+		CHILD=
+	fi
+	cleanup_line
+	exit 0
+}
+trap terminate TERM INT
+
+while :; do
+	if load_line_config && reconcile_line; then
+		/usr/sbin/airoha-pond --line "$LINE" --mode "$EFFECTIVE_MODE" &
+		CHILD=$!
+		wait "$CHILD"
+		status=$?
+		CHILD=
+		SETTINGS_APPLIED=0
+		log "protocol agent exited with status $status; retrying"
+	fi
+	cleanup_line
+	sleep "$RETRY_INTERVAL"
+done

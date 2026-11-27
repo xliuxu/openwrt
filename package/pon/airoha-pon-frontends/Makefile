@@ -1,0 +1,57 @@
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# Local fork of pbs05/openwrt-pon-drivers at e5194d2dfd169eef8f4a944fdc3f929e0287b680.
+# Keep redistribution-disabled firmware out of the package and image.
+
+include $(TOPDIR)/rules.mk
+include $(INCLUDE_DIR)/kernel.mk
+
+PKG_NAME:=airoha-pon-frontends
+PKG_RELEASE:=15
+PKG_LICENSE:=GPL-2.0-only
+
+include $(INCLUDE_DIR)/package.mk
+
+define KernelPackage/airoha-pon-frontend
+  SUBMENU:=Network Devices
+  TITLE:=Airoha PON frontend core
+  DEPENDS:=@(TARGET_airoha_an7581||TARGET_airoha_an7583)
+  FILES:=$(PKG_BUILD_DIR)/airoha-pon-frontend-core.ko
+  AUTOLOAD:=$(call AutoProbe,airoha-pon-frontend-core)
+endef
+
+define KernelPackage/airoha-pon-frontend/description
+  Common interface for Airoha PON optical frontends.
+endef
+
+define KernelPackage/airoha-en7572
+  SUBMENU:=Network Devices
+  TITLE:=Airoha EN7572 PON frontend driver
+  DEPENDS:=@(TARGET_airoha_an7581||TARGET_airoha_an7583) +kmod-airoha-pon-frontend
+  FILES:=$(PKG_BUILD_DIR)/airoha-en7572.ko
+  AUTOLOAD:=$(call AutoProbe,airoha-en7572)
+endef
+
+define KernelPackage/airoha-en7572/description
+  EN7572 driver module only; authorized firmware must be supplied separately.
+endef
+
+define KernelPackage/airoha-paged-bosa
+  SUBMENU:=Network Devices
+  TITLE:=GN28L95 and UX3363 PON frontends
+  DEPENDS:=@TARGET_airoha_an7581 +kmod-airoha-pon-frontend
+  FILES:=$(PKG_BUILD_DIR)/airoha-paged-bosa.ko
+  AUTOLOAD:=$(call AutoProbe,airoha-paged-bosa)
+endef
+
+define KernelPackage/airoha-paged-bosa/description
+  Paged I2C frontend driver for GN28L95 and UX3363.
+endef
+
+define Build/Compile
+	$(KERNEL_MAKE) M="$(PKG_BUILD_DIR)" modules
+endef
+
+$(eval $(call KernelPackage,airoha-pon-frontend))
+$(eval $(call KernelPackage,airoha-en7572))
+$(eval $(call KernelPackage,airoha-paged-bosa))

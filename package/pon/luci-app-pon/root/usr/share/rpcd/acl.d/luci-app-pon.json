@@ -1,0 +1,25 @@
+{
+  "luci-app-pon": {
+    "description": "Read PON status and configure the PON line",
+    "read": {
+      "uci": [ "pon" ],
+      "ubus": { "file": [ "exec" ] },
+      "file": { "/usr/libexec/luci-pon-status": [ "exec" ] }
+    },
+    "write": {
+      "uci": [ "pon" ],
+      "ubus": { "file": [ "exec" ] },
+      "file": {
+        "/usr/libexec/luci-pon-action start": [ "exec" ],
+        "/usr/libexec/luci-pon-action stop": [ "exec" ]
+      }
+    }
+  },
+  "luci-app-pon-offload": {
+    "description": "Read flow offload status",
+    "read": {
+      "ubus": { "file": [ "exec" ] },
+      "file": { "/usr/libexec/luci-offload-status": [ "exec" ] }
+    }
+  }
+}

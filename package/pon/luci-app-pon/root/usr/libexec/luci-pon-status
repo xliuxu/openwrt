@@ -1,0 +1,50 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Fixed device and paths; never expose subscriber credentials or BOB data.
+[ "$#" -eq 0 ] || exit 2
+. /usr/share/libubox/jshn.sh
+status="$(/usr/sbin/ponctl --device pon0 status --json 2>/dev/null)"
+if ! json_load "$status"; then
+    json_init
+    json_add_boolean available 0
+    json_add_string error 'PON controller is unavailable'
+else
+    json_add_boolean available 1
+    json_add_object software
+    for name in airoha_xpon airoha_en7572 airoha_pon_frontend_core; do
+        loaded=0
+        [ -d /sys/module/"$name" ] && loaded=1
+        json_add_boolean "$name" "$loaded"
+    done
+    running=0
+    pidof airoha-pond >/dev/null 2>&1 && running=1
+    json_add_boolean agent_running "$running"
+    json_add_string interface pon0
+    json_add_string mac_address "$(cat /sys/class/net/pon0/address 2>/dev/null)"
+    json_close_object
+
+    json_add_object traffic
+    for name in rx_bytes tx_bytes rx_packets tx_packets rx_errors tx_errors rx_dropped tx_dropped; do
+        value="$(cat /sys/class/net/pon0/statistics/"$name" 2>/dev/null)"
+        case "$value" in ''|*[!0-9]*) value=0;; esac
+        json_add_string "$name" "$value"
+    done
+    json_close_object
+
+    if [ -r /sys/kernel/debug/airoha-xpon-pon0/pcs ] || [ -r /sys/kernel/debug/airoha-xpon-pon0/registration ]; then
+        json_add_object fiber
+        if [ -r /sys/kernel/debug/airoha-xpon-pon0/pcs ]; then
+            for key in corrected_codewords uncorrected_codewords fec_error_seconds eo_fom; do
+                val="$(awk -v k="$key:" '$1 == k { print $2; exit }' /sys/kernel/debug/airoha-xpon-pon0/pcs 2>/dev/null)"
+                case "$val" in ''|*[!0-9]*) ;; *) json_add_string "$key" "$val" ;; esac
+            done
+        fi
+        if [ -r /sys/kernel/debug/airoha-xpon-pon0/registration ]; then
+            val="$(awk '$1 == "registered_lifetime_ms:" { print $2; exit }' /sys/kernel/debug/airoha-xpon-pon0/registration 2>/dev/null)"
+            case "$val" in ''|*[!0-9]*) ;; *) json_add_string registered_lifetime_ms "$val" ;; esac
+        fi
+        json_close_object
+    fi
+fi
+
+json_dump

@@ -1,0 +1,20 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Exact RPC ACLs expose only these two operations on the fixed PON device.
+[ "$#" -eq 1 ] || exit 2
+case "$1" in
+    stop)
+        /sbin/ip link set pon0 down
+        ;;
+    start)
+        mode="$(uci -q get pon.line0.mode)"
+        case "$mode" in xgpon|xgspon|epon-1g|epon-10g-1g|epon-10g-10g) ;; *) echo 'Select a supported line mode first' >&2; exit 2;; esac
+        /sbin/ip link set pon0 down || exit 1
+        /etc/init.d/pon reload || exit 1
+        # Refresh the agent's cached parent MAC after applying identity.
+        /etc/init.d/airoha-pond reload || exit 1
+        /usr/sbin/ponctl --device pon0 mode set "$mode" || exit 1
+        /sbin/ip link set pon0 up
+        ;;
+    *) exit 2;;
+esac
