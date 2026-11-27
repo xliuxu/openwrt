@@ -1,0 +1,76 @@
+From: xliuxu <xliuxu@gmail.com>
+Subject: [PATCH] net: airoha: honor IFF_MULTICAST in GDM forwarding config
+
+Implement ndo_set_rx_mode() for airoha_eth so disabling multicast on a
+GDM netdev (e.g. `ip link set dev pon0 multicast off` or UCI
+`option multicast '0'`) routes GDM multicast frames to FE_PSE_PORT_DROP
+in hardware instead of waking the CPU for unwanted downstream PON
+multicast floods.
+
+Unicast (UCFQ), broadcast (BCFQ), and other/control (OCFQ) forwarding
+remain unchanged, and ports shared by multiple users keep multicast
+enabled.
+---
+diff --git a/drivers/net/ethernet/airoha/airoha_eth.c b/drivers/net/ethernet/airoha/airoha_eth.c
+index a29c496..f0f1416 100644
+--- a/drivers/net/ethernet/airoha/airoha_eth.c
++++ b/drivers/net/ethernet/airoha/airoha_eth.c
+@@ -2342,6 +2342,36 @@ static void airoha_dev_set_xmit_frame_size(struct net_device *netdev)
+ 					 VLAN_ETH_HLEN + netdev->mtu));
+ }
+ 
++static u32 airoha_dev_fwd_pse_port(struct airoha_gdm_dev *dev)
++{
++	struct airoha_eth *eth = dev->eth;
++
++	if (!airoha_is_lan_gdm_dev(dev) && airoha_ppe_is_enabled(eth, 1))
++		return FE_PSE_PORT_PPE2;
++
++	return FE_PSE_PORT_PPE1;
++}
++
++static void airoha_dev_set_rx_mode(struct net_device *netdev)
++{
++	struct airoha_gdm_dev *dev = netdev_priv(netdev);
++	struct airoha_gdm_port *port = dev->port;
++	struct airoha_eth *eth = dev->eth;
++	u32 mc_port;
++
++	if (!netif_running(netdev) || !port->users)
++		return;
++
++	if (port->users > 1 ||
++	    (netdev->flags & (IFF_PROMISC | IFF_ALLMULTI | IFF_MULTICAST)))
++		mc_port = airoha_dev_fwd_pse_port(dev);
++	else
++		mc_port = FE_PSE_PORT_DROP;
++
++	airoha_fe_rmw(eth, REG_GDM_FWD_CFG(port->id), GDM_MCFQ_MASK,
++		      FIELD_PREP(GDM_MCFQ_MASK, mc_port));
++}
++
+ static int airoha_dev_open(struct net_device *netdev)
+ {
+ 	struct airoha_gdm_dev *dev = netdev_priv(netdev);
+@@ -2403,11 +2433,10 @@ static int airoha_dev_open(struct net_device *netdev)
+ 	airoha_dev_set_xmit_frame_size(netdev);
+ 	port->users++;
+ 
+-	if (!airoha_is_lan_gdm_dev(dev) &&
+-	    airoha_ppe_is_enabled(qdma->eth, 1))
+-		pse_port = FE_PSE_PORT_PPE2;
++	pse_port = airoha_dev_fwd_pse_port(dev);
+ 	airoha_set_gdm_port_fwd_cfg(qdma->eth, REG_GDM_FWD_CFG(port->id),
+ 				    pse_port);
++	airoha_dev_set_rx_mode(netdev);
+ 
+ 	if (netdev->features & NETIF_F_LRO)
+ 		airoha_dev_lro_enable(dev);
+@@ -4120,6 +4149,7 @@ static const struct net_device_ops airoha_netdev_ops = {
+ 	.ndo_start_xmit		= airoha_dev_xmit,
+ 	.ndo_get_stats64        = airoha_dev_get_stats64,
+ 	.ndo_set_mac_address	= airoha_dev_set_macaddr,
++	.ndo_set_rx_mode	= airoha_dev_set_rx_mode,
+ 	.ndo_setup_tc		= airoha_dev_tc_setup,
+ };
+ 
