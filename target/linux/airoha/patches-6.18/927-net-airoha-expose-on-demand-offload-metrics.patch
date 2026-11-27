@@ -1,0 +1,152 @@
+From: xliuxu <xliuxu@gmail.com>
+Subject: [PATCH] net: airoha: expose on-demand offload metrics
+
+Cache the existing NPU firmware-version reply for a read-only sysfs attribute.
+Expose AN7581 PSE queue/buffer gauges and raw CDM/PSE counters through debugfs.
+Do not touch the separately accumulated GDM MIB bank or schedule background work.
+Register definitions follow merbanan/air_tools fe_debug_reg.sh at 99f58fd8.
+---
+--- a/include/linux/soc/airoha/airoha_offload.h
++++ b/include/linux/soc/airoha/airoha_offload.h
+@@ -167,6 +167,8 @@
+ #if (IS_BUILTIN(CONFIG_NET_AIROHA_NPU) || IS_MODULE(CONFIG_NET_AIROHA_NPU))
+ 	struct device *dev;
+ 	struct regmap *regmap;
++	u32 firmware_version;
++	bool firmware_version_valid;
+ 
+ 	struct airoha_npu_core {
+ 		struct airoha_npu *npu;
+--- a/drivers/net/ethernet/airoha/airoha_npu.c
++++ b/drivers/net/ethernet/airoha/airoha_npu.c
+@@ -831,19 +831,42 @@
+ 	msleep(100);
+ 
+ 	if (!airoha_npu_wlan_msg_get(npu, 0, WLAN_FUNC_GET_WAIT_NPU_VERSION,
+-				     &val, sizeof(val), GFP_KERNEL))
++				     &val, sizeof(val), GFP_KERNEL)) {
++		npu->firmware_version = val;
++		npu->firmware_version_valid = true;
+ 		dev_info(dev, "NPU fw version: %0d.%d\n",
+ 			 (val >> 16) & 0xffff, val & 0xffff);
++	}
+ 
+ 	platform_set_drvdata(pdev, npu);
+ 
+ 	return 0;
+ }
++
++static ssize_t firmware_version_show(struct device *dev,
++				     struct device_attribute *attr, char *buf)
++{
++	struct airoha_npu *npu = dev_get_drvdata(dev);
++
++	if (!npu->firmware_version_valid)
++		return -ENODATA;
++
++	return sysfs_emit(buf, "%u.%u\n", npu->firmware_version >> 16,
++			  npu->firmware_version & 0xffff);
++}
++static DEVICE_ATTR_RO(firmware_version);
++
++static struct attribute *airoha_npu_attrs[] = {
++	&dev_attr_firmware_version.attr,
++	NULL,
++};
++ATTRIBUTE_GROUPS(airoha_npu);
+ 
+ static struct platform_driver airoha_npu_driver = {
+ 	.probe = airoha_npu_probe,
+ 	.driver = {
+ 		.name = "airoha-npu",
++		.dev_groups = airoha_npu_groups,
+ 		.of_match_table = of_airoha_npu_match,
+ 	},
+ };
+--- a/drivers/net/ethernet/airoha/airoha_regs.h
++++ b/drivers/net/ethernet/airoha/airoha_regs.h
+@@ -91,6 +91,20 @@
+ 
+ #define REG_FE_VIP_PORT_EN		0x01f0
+ #define REG_FE_IFC_PORT_EN		0x01f4
++
++/* AN7581 Frame Engine status: read-only gauges and raw 32-bit counters. */
++#define REG_FE_PSE_BUFFER_STATUS		(PSE_BASE + 0x04)
++#define FE_PSE_BUFFER_USED_MASK		GENMASK(31, 16)
++#define FE_PSE_BUFFER_FREE_MASK		GENMASK(14, 0)
++#define REG_FE_PSE_PORT_DROPS(_n)	(PSE_BASE + 0x20 + 4 * (_n))
++#define REG_FE_PSE_PORT_QUEUE(_n)	(PSE_BASE + 0x50 + 4 * (_n))
++#define FE_PSE_PORT_IQ_MASK		GENMASK(31, 16)
++#define FE_PSE_PORT_OQ_MASK		GENMASK(15, 0)
++#define REG_FE_CDM_TX_OK(_n)		(CDM_BASE(_n) + 0x180)
++#define REG_FE_CDM_RX_CPU(_n)		(CDM_BASE(_n) + 0x190)
++#define REG_FE_CDM_RX_HWF(_n)		(CDM_BASE(_n) + 0x194)
++#define REG_FE_CDM_RX_CPU_DROP(_n)	(CDM_BASE(_n) + 0x1a0)
++#define REG_FE_CDM_RX_HWF_DROP(_n)	(CDM_BASE(_n) + 0x1a4)
+ 
+ #define REG_PSE_IQ_REV1			(PSE_BASE + 0x08)
+ #define PSE_IQ_RES1_P2_MASK		GENMASK(23, 16)
+--- a/drivers/net/ethernet/airoha/airoha_ppe_debugfs.c
++++ b/drivers/net/ethernet/airoha/airoha_ppe_debugfs.c
+@@ -214,9 +214,61 @@
+ }
+ DEFINE_SHOW_ATTRIBUTE(airoha_ppe_debugfs_config);
+ 
++/* These counters are independent of the GDM MIB bank, which netdev stats
++ * accumulate and clear under the port lock. Do not read or clear that bank
++ * here. CDM and PSE drop values are raw 32-bit snapshots: their reset epoch is
++ * not an accounting ABI. All reads happen only when userspace requests a dump.
++ */
++static int airoha_ppe_debugfs_metrics_show(struct seq_file *m, void *private)
++{
++	static const char * const names[] = {
++		"CDM1", "GDM1", "GDM2", "GDM3", "PPE1",
++		"CDM2", "CDM3", "CDM4", "PPE2", "GDM4",
++	};
++	struct airoha_ppe *ppe = m->private;
++	struct airoha_eth *eth = ppe->eth;
++	u32 queues[ARRAY_SIZE(names)], drops[ARRAY_SIZE(names)];
++	u32 cdm[2][5], buffer;
++	unsigned int i;
++
++	if (eth->soc->version != 0x7581)
++		return -EOPNOTSUPP;
++
++	buffer = airoha_fe_rr(eth, REG_FE_PSE_BUFFER_STATUS);
++	for (i = 0; i < ARRAY_SIZE(names); i++) {
++		queues[i] = airoha_fe_rr(eth, REG_FE_PSE_PORT_QUEUE(i));
++		drops[i] = airoha_fe_rr(eth, REG_FE_PSE_PORT_DROPS(i));
++	}
++	for (i = 0; i < ARRAY_SIZE(cdm); i++) {
++		cdm[i][0] = airoha_fe_rr(eth, REG_FE_CDM_TX_OK(i + 1));
++		cdm[i][1] = airoha_fe_rr(eth, REG_FE_CDM_RX_CPU(i + 1));
++		cdm[i][2] = airoha_fe_rr(eth, REG_FE_CDM_RX_HWF(i + 1));
++		cdm[i][3] = airoha_fe_rr(eth, REG_FE_CDM_RX_CPU_DROP(i + 1));
++		cdm[i][4] = airoha_fe_rr(eth, REG_FE_CDM_RX_HWF_DROP(i + 1));
++	}
++
++	seq_puts(m, "version 1\nsoc 7581\n");
++	seq_printf(m, "buffer %u %u\n",
++		   (u32)FIELD_GET(FE_PSE_BUFFER_USED_MASK, buffer),
++		   (u32)FIELD_GET(FE_PSE_BUFFER_FREE_MASK, buffer));
++	for (i = 0; i < ARRAY_SIZE(cdm); i++)
++		seq_printf(m, "cdm %u %u %u %u %u %u\n", i + 1,
++			   cdm[i][0], cdm[i][1], cdm[i][2], cdm[i][3], cdm[i][4]);
++	for (i = 0; i < ARRAY_SIZE(names); i++)
++		seq_printf(m, "pse %u %s %u %u %u\n", i, names[i],
++			   (u32)FIELD_GET(FE_PSE_PORT_IQ_MASK, queues[i]),
++			   (u32)FIELD_GET(FE_PSE_PORT_OQ_MASK, queues[i]), drops[i]);
++
++	return 0;
++}
++DEFINE_SHOW_ATTRIBUTE(airoha_ppe_debugfs_metrics);
++
+ int airoha_ppe_debugfs_init(struct airoha_ppe *ppe)
+ {
+ 	ppe->debugfs_dir = debugfs_create_dir("ppe", NULL);
++	if (ppe->eth->soc->version == 0x7581)
++		debugfs_create_file("metrics", 0400, ppe->debugfs_dir, ppe,
++				    &airoha_ppe_debugfs_metrics_fops);
+ 	debugfs_create_file("config", 0444, ppe->debugfs_dir, ppe,
+ 			    &airoha_ppe_debugfs_config_fops);
+ 	debugfs_create_file("entries", 0444, ppe->debugfs_dir, ppe,
