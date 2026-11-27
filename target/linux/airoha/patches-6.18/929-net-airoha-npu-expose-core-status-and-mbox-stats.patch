@@ -1,0 +1,94 @@
+From: xliuxu <xliuxu@gmail.com>
+Subject: [PATCH] net: airoha: expose NPU core status and mailbox stats
+
+Expose on-demand read-only NPU hart PC/SP/LR, watchdog state/faults,
+boot mask, and mailbox RPC counters via airoha-npu sysfs 'status'.
+---
+--- a/include/linux/soc/airoha/airoha_offload.h
++++ b/include/linux/soc/airoha/airoha_offload.h
+@@ -169,12 +169,15 @@
+ 	struct regmap *regmap;
+ 	u32 firmware_version;
+ 	bool firmware_version_valid;
++	atomic64_t mbox_ok;
++	atomic64_t mbox_err;
+ 
+ 	struct airoha_npu_core {
+ 		struct airoha_npu *npu;
+ 		/* protect concurrent npu memory accesses */
+ 		spinlock_t lock;
+ 		struct work_struct wdt_work;
++		atomic_t wdt_faults;
+ 		/* Coherent bounce buffer for mailbox cmd/rsp */
+ 		void *buf;
+ 		dma_addr_t addr;
+--- a/drivers/net/ethernet/airoha/airoha_npu.c
++++ b/drivers/net/ethernet/airoha/airoha_npu.c
+@@ -213,6 +213,11 @@
+ 
+ 	spin_unlock_bh(&core->lock);
+ 
++	if (ret)
++		atomic64_inc(&npu->mbox_err);
++	else
++		atomic64_inc(&npu->mbox_ok);
++
+ 	return ret;
+ }
+ 
+@@ -350,8 +355,10 @@
+ 
+ 	regmap_set_bits(npu->regmap, REG_WDT_TIMER_CTRL(c), WDT_INTR_MASK);
+ 	if (!regmap_read(npu->regmap, REG_WDT_TIMER_CTRL(c), &val) &&
+-	    FIELD_GET(WDT_EN_MASK, val))
++	    FIELD_GET(WDT_EN_MASK, val)) {
++		atomic_inc(&core->wdt_faults);
+ 		schedule_work(&core->wdt_work);
++	}
+ 
+ 	return IRQ_HANDLED;
+ }
+@@ -856,8 +863,43 @@
+ }
+ static DEVICE_ATTR_RO(firmware_version);
+ 
++static ssize_t status_show(struct device *dev,
++			   struct device_attribute *attr, char *buf)
++{
++	struct airoha_npu *npu = dev_get_drvdata(dev);
++	u32 boot_mask = 0, mib31 = 0;
++	int i, len = 0;
++
++	regmap_read(npu->regmap, REG_CR_BOOT_CONFIG, &boot_mask);
++	regmap_read(npu->regmap, REG_CR_NPU_MIB(31), &mib31);
++
++	len += sysfs_emit_at(buf, len, "boot_mask 0x%02x\n", boot_mask & 0xff);
++	len += sysfs_emit_at(buf, len, "mib31 0x%08x\n", mib31);
++	len += sysfs_emit_at(buf, len, "mbox_ok %lld\n",
++			     (long long)atomic64_read(&npu->mbox_ok));
++	len += sysfs_emit_at(buf, len, "mbox_err %lld\n",
++			     (long long)atomic64_read(&npu->mbox_err));
++
++	for (i = 0; i < NPU_NUM_CORES; i++) {
++		u32 dbg[3] = { 0 }, wdt = 0;
++
++		regmap_bulk_read(npu->regmap, REG_PC_DBG(i), dbg,
++				 ARRAY_SIZE(dbg));
++		regmap_read(npu->regmap, REG_WDT_TIMER_CTRL(i), &wdt);
++		len += sysfs_emit_at(buf, len,
++				     "core %d pc 0x%08x sp 0x%08x lr 0x%08x wdt_en %lu wdt_faults %d\n",
++				     i, dbg[0], dbg[1], dbg[2],
++				     (unsigned long)FIELD_GET(WDT_EN_MASK, wdt),
++				     atomic_read(&npu->cores[i].wdt_faults));
++	}
++
++	return len;
++}
++static DEVICE_ATTR_RO(status);
++
+ static struct attribute *airoha_npu_attrs[] = {
+ 	&dev_attr_firmware_version.attr,
++	&dev_attr_status.attr,
+ 	NULL,
+ };
+ ATTRIBUTE_GROUPS(airoha_npu);
