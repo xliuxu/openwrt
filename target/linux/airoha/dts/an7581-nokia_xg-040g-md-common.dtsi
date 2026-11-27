@@ -33,12 +33,16 @@
 			color = <LED_COLOR_ID_GREEN>;
 			function = LED_FUNCTION_WAN;
 			gpios = <&en7581_pinctrl 18 GPIO_ACTIVE_LOW>;
+			/* The xPON MAC registers this trigger as pon0-registration. */
+			linux,default-trigger = "pon0-registration";
 		};
 
 		led-2 {
 			color = <LED_COLOR_ID_RED>;
 			function = LED_FUNCTION_WAN;
 			gpios = <&en7581_pinctrl 19 GPIO_ACTIVE_LOW>;
+			/* Slow blink while the PON driver reports optical loss. */
+			linux,default-trigger = "pon0-los";
 		};
 
 		led-3 {
@@ -97,6 +101,14 @@
 &en7581_pinctrl {
 	gpio-ranges = <&en7581_pinctrl 0 13 50>;
 
+	/* Keep GPIO38 available to the frontend's TX_DISABLE descriptor. */
+	pon_pins: pon-pins {
+		mux {
+			function = "pon";
+			groups = "pon_tx_disable_gpio";
+		};
+	};
+
 	mdio_pins: mdio-pins {
 		mux {
 			function = "mdio";
@@ -129,6 +141,39 @@
 			pins = "gpio46";
 		};
 	};
+};
+
+&i2c0 {
+	en7572: optical-front-end@50 {
+		compatible = "airoha,en7572";
+		reg = <0x50>;
+		tx-disable-gpios = <&en7581_pinctrl 38 GPIO_ACTIVE_HIGH>;
+		nvmem-cells = <&pon_calibration>;
+		nvmem-cell-names = "calibration";
+	};
+};
+
+&pon_pcs {
+	status = "okay";
+};
+
+&xpon_mac {
+	pinctrl-names = "default";
+	pinctrl-0 = <&pon_pins>;
+	optical-front-end = <&en7572>;
+	data-path = <&gdm2>;
+	nvmem-cells = <&pon_serial>;
+	nvmem-cell-names = "pon-serial";
+	airoha,default-line-mode = "xgpon";
+	status = "okay";
+};
+
+&gdm2 {
+	airoha,pon-data-path;
+	nvmem-cell-names = "mac-address";
+	/* Stock RI stores LAN at base+0 and PON/WAN at base+1. */
+	nvmem-cells = <&macaddr_factory_3e 1>;
+	status = "okay";
 };
 
 &mdio {

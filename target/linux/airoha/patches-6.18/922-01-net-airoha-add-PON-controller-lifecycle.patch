@@ -1,0 +1,385 @@
+From: xliuxu <xliuxu@gmail.com>
+Date: Tue, 6 Oct 2026 10:12:42 +0000
+Subject: [PATCH] net: airoha: add PON netdev lifecycle and API
+---
+diff --git a/drivers/net/ethernet/airoha/airoha_eth.c b/drivers/net/ethernet/airoha/airoha_eth.c
+index 4e7087f..0e22d3a 100644
+--- a/drivers/net/ethernet/airoha/airoha_eth.c
++++ b/drivers/net/ethernet/airoha/airoha_eth.c
+@@ -2201,15 +2201,29 @@ static int airoha_dev_open(struct net_device *netdev)
+ 		return -EBUSY;
+ 	}
+ 
+-	err = phylink_of_phy_connect(dev->phylink, netdev->dev.of_node, 0);
+-	if (err) {
+-		netdev_err(netdev, "could not attach PHY: %d\n", err);
+-		return err;
++	if (test_bit(AIROHA_DEV_F_PON, &dev->flags) &&
++	    (!dev->pon_link_ops || !dev->pon_link_priv))
++		return -ENODEV;
++
++	if (dev->phylink) {
++		err = phylink_of_phy_connect(dev->phylink,
++					     netdev->dev.of_node, 0);
++		if (err) {
++			netdev_err(netdev, "could not attach PHY: %d\n", err);
++			return err;
++		}
++
++		phylink_start(dev->phylink);
+ 	}
+ 
+-	phylink_start(dev->phylink);
++	if (test_bit(AIROHA_DEV_F_PON, &dev->flags)) {
++		/* The line controller starts TX after O5 bearer setup. */
++		netif_carrier_off(netdev);
++		netif_tx_disable(netdev);
++	} else {
++		netif_tx_start_all_queues(netdev);
++	}
+ 
+-	netif_tx_start_all_queues(netdev);
+ 	err = airoha_set_vip_for_gdm_port(dev, true);
+ 	if (err)
+ 		goto err_phy_stop;
+@@ -2234,12 +2248,34 @@ static int airoha_dev_open(struct net_device *netdev)
+ 	if (netdev->features & NETIF_F_LRO)
+ 		airoha_dev_lro_enable(dev);
+ 
++	if (test_bit(AIROHA_DEV_F_PON, &dev->flags)) {
++		/* Start the PON line asynchronously after QDMA and NAPI are ready. */
++		err = dev->pon_link_ops->start(dev->pon_link_priv);
++		if (err) {
++			netdev_err(netdev, "failed to queue PON line start: %d\n",
++				   err);
++			dev->pon_link_ops->stop(dev->pon_link_priv);
++			if (--port->users)
++				airoha_ppe_set_xmit_frame_size(dev);
++			else
++				airoha_set_gdm_port_fwd_cfg(
++					qdma->eth, REG_GDM_FWD_CFG(port->id),
++					FE_PSE_PORT_DROP);
++			if (netdev->features & NETIF_F_LRO)
++				airoha_dev_lro_disable(dev);
++			airoha_set_vip_for_gdm_port(dev, false);
++			return err;
++		}
++	}
++
+ 	return 0;
+ 
+ err_phy_stop:
+ 	netif_tx_stop_all_queues(netdev);
+-	phylink_stop(dev->phylink);
+-	phylink_disconnect_phy(dev->phylink);
++	if (dev->phylink) {
++		phylink_stop(dev->phylink);
++		phylink_disconnect_phy(dev->phylink);
++	}
+ 
+ 	return err;
+ }
+@@ -2249,8 +2285,14 @@ static int airoha_dev_stop(struct net_device *netdev)
+ 	struct airoha_gdm_dev *dev = netdev_priv(netdev);
+ 	struct airoha_gdm_port *port = dev->port;
+ 
+-	phylink_stop(dev->phylink);
++	if (dev->phylink)
++		phylink_stop(dev->phylink);
++
+ 	netif_tx_disable(netdev);
++	netif_carrier_off(netdev);
++	if (test_bit(AIROHA_DEV_F_PON, &dev->flags) && dev->pon_link_ops)
++		/* Stop the controller before tearing down shared QDMA and NAPI. */
++		dev->pon_link_ops->stop(dev->pon_link_priv);
+ 	airoha_set_vip_for_gdm_port(dev, false);
+ 
+ 	if (--port->users)
+@@ -2263,7 +2305,8 @@ static int airoha_dev_stop(struct net_device *netdev)
+ 	if (netdev->features & NETIF_F_LRO)
+ 		airoha_dev_lro_disable(dev);
+ 
+-	phylink_disconnect_phy(dev->phylink);
++	if (dev->phylink)
++		phylink_disconnect_phy(dev->phylink);
+ 
+ 	return 0;
+ }
+@@ -2853,6 +2896,9 @@ airoha_ethtool_get_link_ksettings(struct net_device *netdev,
+ {
+ 	struct airoha_gdm_dev *dev = netdev_priv(netdev);
+ 
++	if (!dev->phylink)
++		return -EOPNOTSUPP;
++
+ 	return phylink_ethtool_ksettings_get(dev->phylink, cmd);
+ }
+ 
+@@ -2862,6 +2908,9 @@ airoha_ethtool_set_link_ksettings(struct net_device *netdev,
+ {
+ 	struct airoha_gdm_dev *dev = netdev_priv(netdev);
+ 
++	if (!dev->phylink)
++		return -EOPNOTSUPP;
++
+ 	return phylink_ethtool_ksettings_set(dev->phylink, cmd);
+ }
+ 
+@@ -3999,9 +4048,22 @@ static int airoha_alloc_gdm_device(struct airoha_eth *eth,
+ 	dev->port = port;
+ 	dev->eth = eth;
+ 	dev->nbq = nbq;
++	if (of_property_read_bool(np, "airoha,pon-data-path")) {
++		/* PON GDM2 shares QDMA/NAPI while airoha-xpon owns carrier state. */
++		if (port->id != AIROHA_GDM2_IDX) {
++			dev_err(eth->dev,
++				"airoha,pon-data-path is valid only on GDM2\n");
++			return -EINVAL;
++		}
++		set_bit(AIROHA_DEV_F_PON, &dev->flags);
++		/* Netdev enumeration assigns one index to each PON data path. */
++		strscpy(netdev->name, "pon%d", IFNAMSIZ);
++		netif_carrier_off(netdev);
++	}
+ 	port->devs[index] = dev;
+ 
+-	return airoha_setup_phylink(netdev);
++	return test_bit(AIROHA_DEV_F_PON, &dev->flags) ? 0 :
++		airoha_setup_phylink(netdev);
+ }
+ 
+ static int airoha_alloc_gdm_port(struct airoha_eth *eth,
+@@ -4273,7 +4335,8 @@ static void airoha_remove(struct platform_device *pdev)
+ 
+ 			netdev = netdev_from_priv(dev);
+ 			unregister_netdev(netdev);
+-			phylink_destroy(dev->phylink);
++			if (dev->phylink)
++				phylink_destroy(dev->phylink);
+ 			of_node_put(netdev->dev.of_node);
+ 		}
+ 		airoha_metadata_dst_free(port);
+diff --git a/drivers/net/ethernet/airoha/airoha_eth.h b/drivers/net/ethernet/airoha/airoha_eth.h
+index f8a15a6..d2840e0 100644
+--- a/drivers/net/ethernet/airoha/airoha_eth.h
++++ b/drivers/net/ethernet/airoha/airoha_eth.h
+@@ -7,6 +7,7 @@
+ #ifndef AIROHA_ETH_H
+ #define AIROHA_ETH_H
+ 
++#include <linux/airoha-eth.h>
+ #include <linux/debugfs.h>
+ #include <linux/etherdevice.h>
+ #include <linux/iopoll.h>
+@@ -199,6 +200,7 @@ struct airoha_queue_entry {
+ 			struct list_head list;
+ 			struct sk_buff *skb;
+ 			enum airoha_dma_map_type dma_type;
++			bool control_dev_held;
+ 		};
+ 	};
+ 	dma_addr_t dma_addr;
+@@ -590,6 +592,51 @@ struct airoha_qdma {
+ enum airoha_dev_flags {
+ 	AIROHA_DEV_F_WAN,
+ 	AIROHA_DEV_F_TX_QOS,
++	AIROHA_DEV_F_PON,
++};
++
++#define AIROHA_PON_QDMA_GEM_MASK	GENMASK(15, 0)
++#define AIROHA_PON_QDMA_TCONT_MASK	GENMASK(20, 16)
++#define AIROHA_PON_QDMA_PBIT_MASK	GENMASK(28, 21)
++#define AIROHA_PON_QDMA_EPON		BIT(30)
++#define AIROHA_PON_QDMA_VALID		BIT(31)
++
++struct airoha_pon_flow_entry {
++	u32 tag;
++	u16 vlan_id;
++	u8 pbit_mask;
++};
++
++struct airoha_pon_flow_table {
++	struct rcu_head rcu;
++	unsigned int count;
++	struct airoha_pon_flow_entry entries[];
++};
++
++/* NAPI completes descriptors; atomic counters span the TX and RX queues. */
++struct airoha_pon_datapath_counters {
++	atomic64_t tx_packets_submitted;
++	atomic64_t tx_bytes_submitted;
++	atomic64_t tx_packets_completed;
++	atomic64_t tx_bytes_completed;
++	atomic64_t tx_packets_hw_dropped;
++	atomic64_t tx_busy;
++	atomic64_t tx_dropped;
++	atomic64_t tx_no_mapping;
++	atomic64_t rx_data_packets;
++	atomic64_t rx_control_packets;
++	atomic64_t rx_control_fallback;
++	atomic64_t rx_packets_delivered;
++	atomic64_t rx_descriptors_dropped;
++	atomic64_t rx_crc_errors;
++	atomic64_t rx_runt_frames;
++	atomic64_t rx_long_frames;
++	atomic64_t tx_channel_packets[AIROHA_PON_MAX_QDMA_CHANNELS];
++	atomic64_t rx_channel_packets[AIROHA_PON_MAX_QDMA_CHANNELS];
++	u32 last_tx_msg0;
++	u32 last_tx_msg1;
++	u32 last_rx_msg0;
++	u32 last_rx_msg1;
+ };
+ 
+ struct airoha_gdm_dev {
+@@ -606,6 +653,12 @@ struct airoha_gdm_dev {
+ 	unsigned long flags;
+ 	int nbq;
+ 
++	u32 pon_qdma_tag;
++	struct airoha_pon_flow_table __rcu *pon_flow_table;
++	const struct airoha_pon_link_ops *pon_link_ops;
++	void *pon_link_priv;
++	struct airoha_pon_datapath_counters pon_stats;
++
+ 	struct airoha_hw_stats stats;
+ 
+ 	/* Serialize netdev_tx_completed_queue() calls per TX queue during
+diff --git a/drivers/net/ethernet/airoha/airoha_regs.h b/drivers/net/ethernet/airoha/airoha_regs.h
+index 94d53d4..f0915b8 100644
+--- a/drivers/net/ethernet/airoha/airoha_regs.h
++++ b/drivers/net/ethernet/airoha/airoha_regs.h
+@@ -902,6 +902,13 @@
+ #define QDMA_ETH_TXMSG_ACNT_G0_MASK	GENMASK(5, 0)	/* 0x3f do not count */
+ 
+ /* RX MSG0 */
++#define QDMA_ETH_RXMSG_CHANNEL_MASK	GENMASK(7, 3)
++#define QDMA_ETH_RXMSG_OAM_MASK		BIT(8)
++#define QDMA_ETH_RXMSG_CRC_ERR_MASK	BIT(11)
++#define QDMA_ETH_RXMSG_RUNT_MASK		BIT(12)
++#define QDMA_ETH_RXMSG_LONG_MASK		BIT(13)
++#define QDMA_ETH_RXMSG_GEM_MASK		GENMASK(29, 14)
++#define QDMA_ETH_RXMSG_NO_MIC_MASK	BIT(30)
+ #define QDMA_ETH_RXMSG_SPTAG		GENMASK(21, 14)
+ /* RX MSG1 */
+ #define QDMA_ETH_RXMSG_DEI_MASK		BIT(31)
+diff --git a/include/linux/airoha-eth.h b/include/linux/airoha-eth.h
+new file mode 100644
+index 0000000..1e35693
+--- /dev/null
++++ b/include/linux/airoha-eth.h
+@@ -0,0 +1,115 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef _LINUX_AIROHA_ETH_H_
++#define _LINUX_AIROHA_ETH_H_
++
++#include <linux/types.h>
++
++struct net_device;
++struct sk_buff;
++
++/* PON control metadata; skb->data carries the raw OMCI or OAM PDU. */
++struct airoha_pon_ctrl_rx_info {
++	u16 id;		/* XG-PON OMCC/GEM Port-ID; EPON LLID value */
++	u8 channel;	/* EPON LLID table index; normally zero for XG-PON */
++	bool oam;	/* QDMA descriptor carries the OAM/OMCI flag */
++	bool no_mic;	/* Downstream OMCI MIC validation is pending */
++};
++
++enum airoha_pon_ctrl_type {
++	AIROHA_PON_CTRL_OMCI,
++	AIROHA_PON_CTRL_EPON_OAM,
++};
++
++/* Protocol fields describe the frame; airoha_eth builds the QDMA descriptor. */
++struct airoha_pon_ctrl_tx_info {
++	enum airoha_pon_ctrl_type type;
++	u16 id;		/* OMCI OMCC ID or EPON OAM LLID value */
++	u8 channel;	/* Zero for OMCI; EPON LLID table index */
++	u8 key_index;	/* OMCI OIK group; zero for EPON */
++};
++
++#define AIROHA_PON_VID_ANY	0xffff
++#define AIROHA_PON_MAX_QDMA_CHANNELS	32
++
++/*
++ * QDMA is the shared data plane for all PON protocols. Counters accumulate
++ * over the pon netdev lifetime and span one registration and service cycle.
++ */
++struct airoha_pon_datapath_stats {
++	u64 tx_packets_submitted;
++	u64 tx_bytes_submitted;
++	u64 tx_packets_completed;
++	u64 tx_bytes_completed;
++	u64 tx_packets_hw_dropped;
++	u64 tx_busy;
++	u64 tx_dropped;
++	u64 tx_no_mapping;
++	u64 rx_data_packets;
++	u64 rx_control_packets;
++	u64 rx_control_fallback;
++	u64 rx_packets_delivered;
++	u64 rx_descriptors_dropped;
++	u64 rx_crc_errors;
++	u64 rx_runt_frames;
++	u64 rx_long_frames;
++	u64 tx_channel_packets[AIROHA_PON_MAX_QDMA_CHANNELS];
++	u64 rx_channel_packets[AIROHA_PON_MAX_QDMA_CHANNELS];
++	u32 last_tx_msg0;
++	u32 last_tx_msg1;
++	u32 last_rx_msg0;
++	u32 last_rx_msg1;
++};
++
++/* XG-PON upstream classifier keyed by vlan_id and pbit_mask. */
++struct airoha_pon_flow_config {
++	u16 gem_id;
++	u16 vlan_id;
++	u8 tcont;
++	u8 pbit_mask;
++};
++
++/* Start the line asynchronously; stop() quiesces TX producers and drains work. */
++struct airoha_pon_link_ops {
++	int (*start)(void *priv);
++	void (*stop)(void *priv);
++	/* NAPI/RCU context; must not sleep. Classifies frames without OAM flags. */
++	bool (*match_control)(void *priv,
++			      const struct airoha_pon_ctrl_rx_info *info);
++	/* NAPI/RCU context; must not sleep and takes skb ownership on return. */
++	void (*rx_control)(void *priv, struct sk_buff *skb,
++			   const struct airoha_pon_ctrl_rx_info *info);
++	/* NAPI/RCU context; must not sleep while waking control TX queues. */
++	void (*wake_control_tx)(void *priv);
++};
++
++/* Configure the T-CONT and GEM Port-ID mapping used by QDMA TX descriptors. */
++int airoha_eth_pon_configure(struct net_device *netdev, u8 tcont,
++			     u16 gem_id, bool valid);
++/* Configuration may wait for in-flight NAPI users while replacing flows. */
++int airoha_eth_pon_replace_flows(
++	struct net_device *netdev, const struct airoha_pon_flow_config *flows,
++	unsigned int count);
++int airoha_eth_pon_configure_epon(struct net_device *netdev, u8 channel,
++				  bool valid);
++int airoha_eth_pon_get_datapath_stats(
++	struct net_device *netdev, struct airoha_pon_datapath_stats *stats);
++/*
++ * Send control_netdev frames through the pon_netdev QDMA ring. The control
++ * device must be a distinct netdev, not one of this driver's GDM devices.
++ * NETDEV_TX_BUSY retains caller ownership of skb; other returns consume it.
++ * On acceptance, the QDMA entry holds a device reference until completion
++ * or final ring cleanup so BQL completion cannot outlive control_netdev.
++ * Before unregistering control_netdev, stop its TX producers and unregister
++ * the PON controller. Its driver must preserve this TX queue's BQL state
++ * until accepted skbs drain; unregister waits for their held device refs.
++ */
++int airoha_eth_pon_xmit_control(
++	struct net_device *pon_netdev, struct net_device *control_netdev,
++	struct sk_buff *skb, const struct airoha_pon_ctrl_tx_info *info);
++int airoha_eth_pon_register_controller(
++	struct net_device *netdev, const struct airoha_pon_link_ops *ops,
++	void *priv);
++void airoha_eth_pon_unregister_controller(struct net_device *netdev,
++					  void *priv);
++
++#endif

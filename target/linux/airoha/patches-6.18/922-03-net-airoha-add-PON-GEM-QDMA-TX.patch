@@ -1,0 +1,783 @@
+From: xliuxu <xliuxu@gmail.com>
+Date: Tue, 6 Oct 2026 10:13:11 +0000
+Subject: [PATCH] net: airoha: add PON GEM QDMA TX paths
+---
+diff --git a/drivers/net/ethernet/airoha/airoha_eth.c b/drivers/net/ethernet/airoha/airoha_eth.c
+index 00f285b..baa1525 100644
+--- a/drivers/net/ethernet/airoha/airoha_eth.c
++++ b/drivers/net/ethernet/airoha/airoha_eth.c
+@@ -7,6 +7,7 @@
+ #include <linux/of_net.h>
+ #include <linux/of_reserved_mem.h>
+ #include <linux/platform_device.h>
++#include <linux/slab.h>
+ #include <linux/tcp.h>
+ #include <linux/pcs/pcs.h>
+ #include <linux/u64_stats_sync.h>
+@@ -20,6 +21,8 @@
+ #include "airoha_regs.h"
+ #include "airoha_eth.h"
+ 
++static const struct net_device_ops airoha_netdev_ops;
++
+ u32 airoha_rr(void __iomem *base, u32 offset)
+ {
+ 	return readl(base + offset);
+@@ -1302,6 +1305,19 @@ static void airoha_qdma_wake_netdev_txqs(struct airoha_queue *q)
+ 
+ 				netif_wake_subqueue(netdev, j);
+ 			}
++
++			if (test_bit(AIROHA_DEV_F_PON, &dev->flags)) {
++				const struct airoha_pon_link_ops *ops;
++				void *priv;
++
++				/* Wake control queues mapped to each recovered QDMA ring. */
++				rcu_read_lock();
++				ops = smp_load_acquire(&dev->pon_link_ops);
++				priv = READ_ONCE(dev->pon_link_priv);
++				if (ops && ops->wake_control_tx && priv)
++					ops->wake_control_tx(priv, qid);
++				rcu_read_unlock();
++			}
+ 		}
+ 	}
+ 	q->txq_stopped = false;
+@@ -1324,6 +1340,8 @@ static void airoha_unmap_xmit_buf(struct airoha_eth *eth,
+ 		break;
+ 	}
+ 	e->dma_type = AIROHA_DMA_UNMAPPED;
++	e->dma_addr = 0;
++	e->control_dev_held = false;
+ }
+ 
+ static int airoha_qdma_tx_napi_poll(struct napi_struct *napi, int budget)
+@@ -1351,6 +1369,8 @@ static int airoha_qdma_tx_napi_poll(struct napi_struct *napi, int budget)
+ 		struct airoha_queue *q;
+ 		u32 index, desc_ctrl;
+ 		struct sk_buff *skb;
++		struct net_device *skb_dev;
++		bool dev_held;
+ 
+ 		if (val == 0xff)
+ 			break;
+@@ -1386,6 +1406,9 @@ static int airoha_qdma_tx_napi_poll(struct napi_struct *napi, int budget)
+ 
+ 		e = &q->entry[index];
+ 		skb = e->skb;
++		skb_dev = skb ? skb->dev : NULL;
++		dev_held = e->control_dev_held;
++		e->control_dev_held = false;
+ 		e->skb = NULL;
+ 
+ 		airoha_unmap_xmit_buf(eth, e);
+@@ -1396,17 +1419,34 @@ static int airoha_qdma_tx_napi_poll(struct napi_struct *napi, int budget)
+ 		q->queued--;
+ 
+ 		if (skb) {
+-			struct airoha_gdm_dev *dev = netdev_priv(skb->dev);
+-			u16 qidx = skb_get_queue_mapping(skb);
++			struct airoha_gdm_dev *dev = NULL;
+ 			struct netdev_queue *txq;
+ 
+-			txq = skb_get_tx_queue(skb->dev, skb);
++			if (skb_dev->netdev_ops == &airoha_netdev_ops)
++				dev = netdev_priv(skb_dev);
++			if (dev && test_bit(AIROHA_DEV_F_PON, &dev->flags)) {
++				if (desc_ctrl & QDMA_DESC_DROP_MASK) {
++					atomic64_inc(&dev->pon_stats.tx_packets_hw_dropped);
++				} else {
++					atomic64_inc(&dev->pon_stats.tx_packets_completed);
++					atomic64_add(skb->len,
++						     &dev->pon_stats.tx_bytes_completed);
++				}
++			}
++			txq = skb_get_tx_queue(skb_dev, skb);
++			if (dev) {
++				u16 qidx = skb_get_queue_mapping(skb);
+ 
+-			spin_lock_bh(&dev->txq_lock[qidx]);
+-			netdev_tx_completed_queue(txq, 1, skb->len);
+-			spin_unlock_bh(&dev->txq_lock[qidx]);
++				spin_lock_bh(&dev->txq_lock[qidx]);
++				netdev_tx_completed_queue(txq, 1, skb->len);
++				spin_unlock_bh(&dev->txq_lock[qidx]);
++			} else {
++				netdev_tx_completed_queue(txq, 1, skb->len);
++			}
+ 
+ 			dev_kfree_skb_any(skb);
++			if (dev_held)
++				dev_put(skb_dev);
+ 		}
+ 
+ 		if (q->txq_stopped && q->ndesc - q->queued >= q->free_thr) {
+@@ -1562,10 +1602,12 @@ static void airoha_qdma_tx_cleanup(struct airoha_qdma *qdma)
+ 			struct airoha_queue_entry *e = &q->entry[j];
+ 			struct airoha_qdma_desc *desc = &q->desc[j];
+ 			struct sk_buff *skb = e->skb;
++			bool dev_held = e->control_dev_held;
+ 
+ 			if (e->dma_type == AIROHA_DMA_UNMAPPED)
+ 				continue;
+ 
++			e->control_dev_held = false;
+ 			airoha_unmap_xmit_buf(qdma->eth, e);
+ 			list_add_tail(&e->list, &q->tx_list);
+ 
+@@ -1577,12 +1619,15 @@ static void airoha_qdma_tx_cleanup(struct airoha_qdma *qdma)
+ 			WRITE_ONCE(desc->msg2, 0);
+ 
+ 			if (skb) {
++				struct net_device *skb_dev = skb->dev;
+ 				struct netdev_queue *txq;
+ 
+-				txq = skb_get_tx_queue(skb->dev, skb);
++				txq = skb_get_tx_queue(skb_dev, skb);
+ 				netdev_tx_completed_queue(txq, 1, skb->len);
+-				dev_kfree_skb_any(skb);
+ 				e->skb = NULL;
++				dev_kfree_skb_any(skb);
++				if (dev_held)
++					dev_put(skb_dev);
+ 			}
+ 
+ 			q->queued--;
+@@ -2788,38 +2833,136 @@ static int airoha_dev_set_features(struct net_device *netdev,
+ 	return 0;
+ }
+ 
+-static netdev_tx_t airoha_dev_xmit(struct sk_buff *skb,
+-				   struct net_device *netdev)
++static void airoha_pon_skb_vlan(struct sk_buff *skb, u16 *vlan_id,
++				 u8 *pbit)
+ {
+-	struct airoha_gdm_dev *dev = netdev_priv(netdev);
+-	u32 nr_frags, tag, msg0, msg1, len;
++	struct vlan_ethhdr vlan_header;
++	const struct vlan_ethhdr *header;
++	u16 tci;
++
++	*vlan_id = AIROHA_PON_VID_ANY;
++	*pbit = 0;
++	if (skb_vlan_tag_present(skb)) {
++		*vlan_id = skb_vlan_tag_get_id(skb);
++		*pbit = skb_vlan_tag_get_prio(skb);
++		return;
++	}
++
++	header = skb_header_pointer(skb, 0, sizeof(vlan_header), &vlan_header);
++	if (!header || !eth_type_vlan(header->h_vlan_proto))
++		return;
++
++	tci = ntohs(header->h_vlan_TCI);
++	*vlan_id = tci & VLAN_VID_MASK;
++	*pbit = (tci & VLAN_PRIO_MASK) >> VLAN_PRIO_SHIFT;
++}
++
++static u32 airoha_pon_select_flow(struct airoha_gdm_dev *dev,
++				  struct sk_buff *skb)
++{
++	const struct airoha_pon_flow_table *table;
++	const struct airoha_pon_flow_entry *fallback = NULL;
++	u16 vlan_id;
++	u8 pbit;
++	unsigned int i;
++
++	airoha_pon_skb_vlan(skb, &vlan_id, &pbit);
++	table = rcu_dereference(dev->pon_flow_table);
++	if (!table)
++		return 0;
++
++	for (i = 0; i < table->count; i++) {
++		const struct airoha_pon_flow_entry *entry = &table->entries[i];
++
++		if (!(entry->pbit_mask & BIT(pbit)))
++			continue;
++		if (entry->vlan_id == vlan_id)
++			return entry->tag;
++		if (entry->vlan_id == AIROHA_PON_VID_ANY && !fallback)
++			fallback = entry;
++	}
++
++	return fallback ? fallback->tag : 0;
++}
++
++static netdev_tx_t airoha_dev_xmit_common(
++	struct sk_buff *skb, struct net_device *owner_netdev,
++	struct airoha_gdm_dev *dev,
++	const struct airoha_pon_ctrl_tx_info *ctrl)
++{
++	u32 nr_frags, pon_tag, tag, msg0, msg1, len;
+ 	struct airoha_queue_entry *e;
+ 	struct airoha_qdma *qdma;
+ 	struct netdev_queue *txq;
+ 	struct airoha_queue *q;
++	struct device *dma_dev;
+ 	LIST_HEAD(tx_list);
+ 	dma_addr_t addr;
+ 	int i = 0, qid;
+ 	u16 index;
+-	u8 fport;
++	u8 fport, nboq;
++	bool pon_data = !ctrl && test_bit(AIROHA_DEV_F_PON, &dev->flags);
+ 
++	skb->dev = owner_netdev;
+ 	rcu_read_lock();
+ 	qdma = rcu_dereference(dev->qdma);
+ 	qid = airoha_qdma_get_txq(qdma, skb_get_queue_mapping(skb));
+-	tag = airoha_get_dsa_tag(skb, netdev);
+-
+-	msg0 = FIELD_PREP(QDMA_ETH_TXMSG_CHAN_MASK,
+-			  qid / AIROHA_NUM_QOS_QUEUES) |
+-	       FIELD_PREP(QDMA_ETH_TXMSG_QUEUE_MASK,
+-			  qid % AIROHA_NUM_QOS_QUEUES) |
+-	       FIELD_PREP(QDMA_ETH_TXMSG_SP_TAG_MASK, tag);
+-	if (skb->ip_summed == CHECKSUM_PARTIAL)
++	pon_tag = READ_ONCE(dev->pon_qdma_tag);
++
++	if (ctrl) {
++		/* Control frames use dedicated OAM and OMCC descriptor mappings. */
++		msg0 = FIELD_PREP(QDMA_ETH_TXMSG_QUEUE_MASK,
++				  qid % AIROHA_NUM_QOS_QUEUES) |
++		       QDMA_ETH_TXMSG_OAM_MASK;
++		if (ctrl->type == AIROHA_PON_CTRL_OMCI) {
++			msg0 |= FIELD_PREP(QDMA_ETH_TXMSG_SP_TAG_MASK,
++					   ctrl->id) |
++				FIELD_PREP(QDMA_ETH_TXMSG_MIC_IDX_MASK,
++					   ctrl->key_index);
++			nboq = 0;
++		} else {
++			msg0 |= FIELD_PREP(QDMA_ETH_TXMSG_CHAN_MASK,
++					   ctrl->channel);
++			nboq = ctrl->channel;
++		}
++	} else if (test_bit(AIROHA_DEV_F_PON, &dev->flags)) {
++		u8 channel;
++
++		if (!(pon_tag & AIROHA_PON_QDMA_EPON))
++			pon_tag = airoha_pon_select_flow(dev, skb);
++		if (!(pon_tag & AIROHA_PON_QDMA_VALID)) {
++			atomic64_inc(&dev->pon_stats.tx_no_mapping);
++			goto error;
++		}
++
++		channel = FIELD_GET(AIROHA_PON_QDMA_TCONT_MASK, pon_tag);
++		msg0 = FIELD_PREP(QDMA_ETH_TXMSG_CHAN_MASK, channel) |
++		       FIELD_PREP(QDMA_ETH_TXMSG_QUEUE_MASK,
++				  qid % AIROHA_NUM_QOS_QUEUES);
++		/* XG-PON carries the GEM Port-ID in SP_TAG; EPON selects an LLID. */
++		if (!(pon_tag & AIROHA_PON_QDMA_EPON))
++			msg0 |= FIELD_PREP(QDMA_ETH_TXMSG_SP_TAG_MASK,
++					   FIELD_GET(AIROHA_PON_QDMA_GEM_MASK,
++						     pon_tag));
++		/* AN7581 uses the same channel value in CHAN and NBOQ. */
++		nboq = channel;
++	} else {
++		tag = airoha_get_dsa_tag(skb, owner_netdev);
++		msg0 = FIELD_PREP(QDMA_ETH_TXMSG_CHAN_MASK,
++				  qid / AIROHA_NUM_QOS_QUEUES) |
++		       FIELD_PREP(QDMA_ETH_TXMSG_QUEUE_MASK,
++				  qid % AIROHA_NUM_QOS_QUEUES) |
++		       FIELD_PREP(QDMA_ETH_TXMSG_SP_TAG_MASK, tag);
++		nboq = dev->nbq;
++	}
++
++	if (!ctrl && skb->ip_summed == CHECKSUM_PARTIAL)
+ 		msg0 |= FIELD_PREP(QDMA_ETH_TXMSG_TCO_MASK, 1) |
+ 			FIELD_PREP(QDMA_ETH_TXMSG_UCO_MASK, 1) |
+ 			FIELD_PREP(QDMA_ETH_TXMSG_ICO_MASK, 1);
+ 
+ 	/* TSO: fill MSS info in tcp checksum field */
+-	if (skb_is_gso(skb)) {
++	if (!ctrl && skb_is_gso(skb)) {
+ 		if (skb_cow_head(skb, 0))
+ 			goto error;
+ 
+@@ -2833,9 +2976,24 @@ static netdev_tx_t airoha_dev_xmit(struct sk_buff *skb,
+ 	}
+ 
+ 	fport = airoha_get_fe_port(dev);
+-	msg1 = FIELD_PREP(QDMA_ETH_TXMSG_NBOQ_MASK, dev->nbq) |
++	msg1 = FIELD_PREP(QDMA_ETH_TXMSG_NBOQ_MASK, nboq) |
+ 	       FIELD_PREP(QDMA_ETH_TXMSG_FPORT_MASK, fport) |
+ 	       FIELD_PREP(QDMA_ETH_TXMSG_METER_MASK, 0x7f);
++	if (ctrl || test_bit(AIROHA_DEV_F_PON, &dev->flags))
++		msg1 |= FIELD_PREP(QDMA_ETH_TXMSG_ACNT_G0_MASK, 0x1f) |
++			FIELD_PREP(QDMA_ETH_TXMSG_ACNT_G1_MASK, 0x1f);
++	if (ctrl)
++		msg1 |= QDMA_ETH_TXMSG_NO_DROP;
++
++	/* Pad PON data frames to ETH_ZLEN before entering QDMA. */
++	if (pon_data && unlikely(skb->len < ETH_ZLEN)) {
++		if (skb_put_padto(skb, ETH_ZLEN)) {
++			atomic64_inc(&dev->pon_stats.tx_dropped);
++			owner_netdev->stats.tx_dropped++;
++			rcu_read_unlock();
++			return NETDEV_TX_OK;
++		}
++	}
+ 
+ 	q = &qdma->q_tx[qid];
+ 	if (WARN_ON_ONCE(!q->ndesc))
+@@ -2846,11 +3004,14 @@ static netdev_tx_t airoha_dev_xmit(struct sk_buff *skb,
+ 	if (q->flushing)
+ 		goto error_unlock;
+ 
+-	txq = skb_get_tx_queue(netdev, skb);
++	dma_dev = dev->eth->dev;
++	txq = skb_get_tx_queue(owner_netdev, skb);
+ 	nr_frags = 1 + skb_shinfo(skb)->nr_frags;
+ 
+ 	if (q->queued + nr_frags >= q->ndesc) {
+-		/* not enough space in the queue */
++		/* not enough space in the shared queue */
++		if (pon_data)
++			atomic64_inc(&dev->pon_stats.tx_busy);
+ 		netif_tx_stop_queue(txq);
+ 		q->txq_stopped = true;
+ 		spin_unlock_bh(&q->lock);
+@@ -2862,9 +3023,8 @@ static netdev_tx_t airoha_dev_xmit(struct sk_buff *skb,
+ 	e = list_first_entry(&q->tx_list, struct airoha_queue_entry,
+ 			     list);
+ 	len = skb_headlen(skb);
+-	addr = dma_map_single(netdev->dev.parent, skb->data, len,
+-			      DMA_TO_DEVICE);
+-	if (unlikely(dma_mapping_error(netdev->dev.parent, addr)))
++	addr = dma_map_single(dma_dev, skb->data, len, DMA_TO_DEVICE);
++	if (unlikely(dma_mapping_error(dma_dev, addr)))
+ 		goto error_unlock;
+ 
+ 	e->dma_type = AIROHA_DMA_MAP_SINGLE;
+@@ -2879,6 +3039,7 @@ static netdev_tx_t airoha_dev_xmit(struct sk_buff *skb,
+ 		e->skb = i == nr_frags - 1 ? skb : NULL;
+ 		e->dma_addr = addr;
+ 		e->dma_len = len;
++		e->control_dev_held = ctrl && e->skb;
+ 
+ 		e = list_first_entry(&q->tx_list, struct airoha_queue_entry,
+ 				     list);
+@@ -2899,14 +3060,26 @@ static netdev_tx_t airoha_dev_xmit(struct sk_buff *skb,
+ 			break;
+ 
+ 		len = skb_frag_size(frag);
+-		addr = skb_frag_dma_map(netdev->dev.parent, frag, 0, len,
+-					DMA_TO_DEVICE);
+-		if (unlikely(dma_mapping_error(netdev->dev.parent, addr)))
++		addr = skb_frag_dma_map(dma_dev, frag, 0, len, DMA_TO_DEVICE);
++		if (unlikely(dma_mapping_error(dma_dev, addr)))
+ 			goto error_unmap;
+ 
+ 		e->dma_type = AIROHA_DMA_MAP_PAGE;
+ 	}
+ 	q->queued += i;
++	if (pon_data) {
++		u8 channel = FIELD_GET(QDMA_ETH_TXMSG_CHAN_MASK, msg0);
++
++		atomic64_inc(&dev->pon_stats.tx_packets_submitted);
++		atomic64_add(skb->len, &dev->pon_stats.tx_bytes_submitted);
++		atomic64_inc(&dev->pon_stats.tx_channel_packets[channel]);
++		WRITE_ONCE(dev->pon_stats.last_tx_msg0, msg0);
++		WRITE_ONCE(dev->pon_stats.last_tx_msg1, msg1);
++	}
++	if (ctrl) {
++		owner_netdev->stats.tx_packets++;
++		owner_netdev->stats.tx_bytes += skb->len;
++	}
+ 
+ 	skb_tx_timestamp(skb);
+ 	netdev_tx_sent_queue(txq, skb->len);
+@@ -2919,6 +3092,9 @@ static netdev_tx_t airoha_dev_xmit(struct sk_buff *skb,
+ 		airoha_qdma_rmw(qdma, REG_TX_CPU_IDX(qid),
+ 				TX_RING_CPU_IDX_MASK,
+ 				FIELD_PREP(TX_RING_CPU_IDX_MASK, index));
++	/* No error path remains after QDMA software state owns the skb. */
++	if (ctrl)
++		dev_hold(owner_netdev);
+ 
+ 	spin_unlock_bh(&q->lock);
+ 	rcu_read_unlock();
+@@ -2932,13 +3108,64 @@ error_unmap:
+ error_unlock:
+ 	spin_unlock_bh(&q->lock);
+ error:
++	if (pon_data)
++		atomic64_inc(&dev->pon_stats.tx_dropped);
+ 	dev_kfree_skb_any(skb);
+-	netdev->stats.tx_dropped++;
++	owner_netdev->stats.tx_dropped++;
+ 	rcu_read_unlock();
+ 
+ 	return NETDEV_TX_OK;
+ }
+ 
++static netdev_tx_t airoha_dev_xmit(struct sk_buff *skb,
++				   struct net_device *netdev)
++{
++	return airoha_dev_xmit_common(skb, netdev, netdev_priv(netdev), NULL);
++}
++
++static void airoha_pon_read_datapath_stats(
++	struct airoha_gdm_dev *dev, struct airoha_pon_datapath_stats *stats)
++{
++	unsigned int i;
++
++	stats->tx_packets_submitted =
++		atomic64_read(&dev->pon_stats.tx_packets_submitted);
++	stats->tx_bytes_submitted =
++		atomic64_read(&dev->pon_stats.tx_bytes_submitted);
++	stats->tx_packets_completed =
++		atomic64_read(&dev->pon_stats.tx_packets_completed);
++	stats->tx_bytes_completed =
++		atomic64_read(&dev->pon_stats.tx_bytes_completed);
++	stats->tx_packets_hw_dropped =
++		atomic64_read(&dev->pon_stats.tx_packets_hw_dropped);
++	stats->tx_busy = atomic64_read(&dev->pon_stats.tx_busy);
++	stats->tx_dropped = atomic64_read(&dev->pon_stats.tx_dropped);
++	stats->tx_no_mapping = atomic64_read(&dev->pon_stats.tx_no_mapping);
++	stats->rx_data_packets =
++		atomic64_read(&dev->pon_stats.rx_data_packets);
++	stats->rx_control_packets =
++		atomic64_read(&dev->pon_stats.rx_control_packets);
++	stats->rx_control_fallback =
++		atomic64_read(&dev->pon_stats.rx_control_fallback);
++	stats->rx_packets_delivered =
++		atomic64_read(&dev->pon_stats.rx_packets_delivered);
++	stats->rx_descriptors_dropped =
++		atomic64_read(&dev->pon_stats.rx_descriptors_dropped);
++	stats->rx_crc_errors = atomic64_read(&dev->pon_stats.rx_crc_errors);
++	stats->rx_runt_frames = atomic64_read(&dev->pon_stats.rx_runt_frames);
++	stats->rx_long_frames = atomic64_read(&dev->pon_stats.rx_long_frames);
++	for (i = 0; i < AIROHA_PON_MAX_QDMA_CHANNELS; i++) {
++		stats->tx_channel_packets[i] =
++			atomic64_read(&dev->pon_stats.tx_channel_packets[i]);
++		stats->rx_channel_packets[i] =
++			atomic64_read(&dev->pon_stats.rx_channel_packets[i]);
++	}
++	stats->last_tx_msg0 = READ_ONCE(dev->pon_stats.last_tx_msg0);
++	stats->last_tx_msg1 = READ_ONCE(dev->pon_stats.last_tx_msg1);
++	stats->last_rx_msg0 = READ_ONCE(dev->pon_stats.last_rx_msg0);
++	stats->last_rx_msg1 = READ_ONCE(dev->pon_stats.last_rx_msg1);
++}
++
+ static void airoha_ethtool_get_drvinfo(struct net_device *netdev,
+ 				       struct ethtool_drvinfo *info)
+ {
+@@ -3896,6 +4123,245 @@ static const struct net_device_ops airoha_netdev_ops = {
+ 	.ndo_setup_tc		= airoha_dev_tc_setup,
+ };
+ 
++int airoha_eth_pon_xmit_control(
++	struct net_device *pon_netdev, struct net_device *control_netdev,
++	struct sk_buff *skb, const struct airoha_pon_ctrl_tx_info *info)
++{
++	struct airoha_gdm_dev *dev;
++
++	/* pon_netdev owns QDMA while control_netdev owns the control queue. */
++	if (!pon_netdev || !control_netdev || !skb || !info ||
++	    pon_netdev->netdev_ops != &airoha_netdev_ops ||
++	    control_netdev->netdev_ops == &airoha_netdev_ops)
++		goto drop;
++	dev = netdev_priv(pon_netdev);
++	if (!test_bit(AIROHA_DEV_F_PON, &dev->flags) ||
++	    !netif_running(pon_netdev) || !READ_ONCE(dev->pon_link_ops))
++		goto drop;
++	if (info->type != AIROHA_PON_CTRL_OMCI &&
++	    info->type != AIROHA_PON_CTRL_EPON_OAM)
++		goto drop;
++	if (info->channel >= 32 || info->key_index >= 2)
++		goto drop;
++	if (info->type == AIROHA_PON_CTRL_OMCI && info->channel)
++		goto drop;
++
++	return airoha_dev_xmit_common(skb, control_netdev, dev, info);
++
++drop:
++	if (skb)
++		dev_kfree_skb_any(skb);
++	if (control_netdev)
++		control_netdev->stats.tx_dropped++;
++	return NETDEV_TX_OK;
++}
++EXPORT_SYMBOL_GPL(airoha_eth_pon_xmit_control);
++
++int airoha_eth_pon_replace_flows(
++	struct net_device *netdev, const struct airoha_pon_flow_config *flows,
++	unsigned int count)
++{
++	struct airoha_pon_flow_table *table = NULL, *old;
++	struct airoha_gdm_dev *dev;
++	unsigned int i, j;
++
++	if (!netdev || netdev->netdev_ops != &airoha_netdev_ops)
++		return -EINVAL;
++	dev = netdev_priv(netdev);
++	if (!test_bit(AIROHA_DEV_F_PON, &dev->flags))
++		return -EOPNOTSUPP;
++	if (count > 32 || (count && !flows))
++		return -EINVAL;
++	if (count) {
++		table = kzalloc(struct_size(table, entries, count), GFP_KERNEL);
++		if (!table)
++			return -ENOMEM;
++		table->count = count;
++		for (i = 0; i < count; i++) {
++			if (flows[i].tcont >= 32 ||
++			    (flows[i].vlan_id > 4094 &&
++			     flows[i].vlan_id != AIROHA_PON_VID_ANY) ||
++			    !flows[i].pbit_mask) {
++				kfree(table);
++				return -EINVAL;
++			}
++			/*
++			 * VID_ANY matches untagged frames and follows exact VID lookup.
++			 * Duplicate VID and P-bit keys conflict.
++			 */
++			for (j = 0; j < i; j++)
++				if (flows[i].vlan_id == flows[j].vlan_id &&
++				    flows[i].pbit_mask & flows[j].pbit_mask) {
++					kfree(table);
++					return -EINVAL;
++				}
++			table->entries[i].vlan_id = flows[i].vlan_id;
++			table->entries[i].pbit_mask = flows[i].pbit_mask;
++			table->entries[i].tag = AIROHA_PON_QDMA_VALID |
++				FIELD_PREP(AIROHA_PON_QDMA_TCONT_MASK,
++					   flows[i].tcont) |
++				FIELD_PREP(AIROHA_PON_QDMA_GEM_MASK,
++					   flows[i].gem_id) |
++				FIELD_PREP(AIROHA_PON_QDMA_PBIT_MASK,
++					   flows[i].pbit_mask);
++		}
++	}
++
++	mutex_lock(&dev->pon_lock);
++	if (dev->pon_stopping) {
++		mutex_unlock(&dev->pon_lock);
++		kfree(table);
++		return -ENODEV;
++	}
++	WRITE_ONCE(dev->pon_qdma_tag, 0);
++	old = rcu_replace_pointer(dev->pon_flow_table, table, true);
++	mutex_unlock(&dev->pon_lock);
++	synchronize_net();
++	kfree(old);
++	return 0;
++}
++EXPORT_SYMBOL_GPL(airoha_eth_pon_replace_flows);
++
++int airoha_eth_pon_configure(struct net_device *netdev, u8 tcont,
++			     u16 gem_id, bool valid)
++{
++	struct airoha_pon_flow_config flow = {
++		.tcont = tcont,
++		.gem_id = gem_id,
++		.vlan_id = AIROHA_PON_VID_ANY,
++		.pbit_mask = 0xff,
++	};
++
++	return airoha_eth_pon_replace_flows(netdev, valid ? &flow : NULL,
++					    valid ? 1 : 0);
++}
++EXPORT_SYMBOL_GPL(airoha_eth_pon_configure);
++
++int airoha_eth_pon_configure_epon(struct net_device *netdev, u8 channel,
++				  bool valid)
++{
++	struct airoha_gdm_dev *dev;
++	u32 value = 0;
++	int ret;
++
++	if (!netdev || netdev->netdev_ops != &airoha_netdev_ops)
++		return -EINVAL;
++	dev = netdev_priv(netdev);
++	if (!test_bit(AIROHA_DEV_F_PON, &dev->flags))
++		return -EOPNOTSUPP;
++	if (valid && channel >= 32)
++		return -ERANGE;
++	ret = airoha_eth_pon_replace_flows(netdev, NULL, 0);
++	if (ret)
++		return ret;
++	if (valid)
++		value = AIROHA_PON_QDMA_VALID | AIROHA_PON_QDMA_EPON |
++			FIELD_PREP(AIROHA_PON_QDMA_TCONT_MASK, channel);
++
++	mutex_lock(&dev->pon_lock);
++	if (dev->pon_stopping) {
++		mutex_unlock(&dev->pon_lock);
++		return -ENODEV;
++	}
++	WRITE_ONCE(dev->pon_qdma_tag, value);
++	mutex_unlock(&dev->pon_lock);
++	return 0;
++}
++EXPORT_SYMBOL_GPL(airoha_eth_pon_configure_epon);
++
++static void airoha_pon_cleanup_flows(struct airoha_gdm_dev *dev)
++{
++	struct airoha_pon_flow_table *table;
++
++	if (!test_bit(AIROHA_DEV_F_PON, &dev->flags))
++		return;
++
++	mutex_lock(&dev->pon_lock);
++	dev->pon_stopping = true;
++	WRITE_ONCE(dev->pon_qdma_tag, 0);
++	table = rcu_replace_pointer(dev->pon_flow_table, NULL, true);
++	mutex_unlock(&dev->pon_lock);
++
++	/* NAPI may hold a pointer obtained before removal began. */
++	synchronize_net();
++	kfree(table);
++}
++
++int airoha_eth_pon_get_datapath_stats(
++	struct net_device *netdev, struct airoha_pon_datapath_stats *stats)
++{
++	struct airoha_gdm_dev *dev;
++
++	if (!netdev || !stats || netdev->netdev_ops != &airoha_netdev_ops)
++		return -EINVAL;
++	dev = netdev_priv(netdev);
++	if (!test_bit(AIROHA_DEV_F_PON, &dev->flags))
++		return -EOPNOTSUPP;
++
++	memset(stats, 0, sizeof(*stats));
++	airoha_pon_read_datapath_stats(dev, stats);
++	return 0;
++}
++EXPORT_SYMBOL_GPL(airoha_eth_pon_get_datapath_stats);
++
++int airoha_eth_pon_register_controller(
++	struct net_device *netdev, const struct airoha_pon_link_ops *ops,
++	void *priv)
++{
++	struct airoha_gdm_dev *dev;
++	int ret = 0;
++
++	if (!netdev || !ops || !ops->start || !ops->stop ||
++	    !ops->wake_control_tx || !priv ||
++	    netdev->netdev_ops != &airoha_netdev_ops)
++		return -EINVAL;
++	dev = netdev_priv(netdev);
++	if (!test_bit(AIROHA_DEV_F_PON, &dev->flags))
++		return -EOPNOTSUPP;
++
++	/* RTNL serializes controller registration and interface state. */
++	/* The controller takes line ownership while the interface is down. */
++	rtnl_lock();
++	if (netif_running(netdev))
++		ret = -EBUSY;
++	else if (dev->pon_link_ops)
++		ret = -EEXIST;
++	else {
++		WRITE_ONCE(dev->pon_link_priv, priv);
++		/* Release-publish ops after priv is visible to NAPI readers. */
++		smp_store_release(&dev->pon_link_ops, ops);
++	}
++	rtnl_unlock();
++
++	return ret;
++}
++EXPORT_SYMBOL_GPL(airoha_eth_pon_register_controller);
++
++void airoha_eth_pon_unregister_controller(struct net_device *netdev,
++					  void *priv)
++{
++	struct airoha_gdm_dev *dev;
++
++	if (!netdev || netdev->netdev_ops != &airoha_netdev_ops)
++		return;
++	dev = netdev_priv(netdev);
++	if (!test_bit(AIROHA_DEV_F_PON, &dev->flags))
++		return;
++
++	rtnl_lock();
++	if (READ_ONCE(dev->pon_link_priv) == priv) {
++		/* dev_close() completes ndo_stop before clearing the controller pointer. */
++		if (netif_running(netdev))
++			dev_close(netdev);
++		/* synchronize_net() drains NAPI callbacks holding the old ops pointer. */
++		smp_store_release(&dev->pon_link_ops, NULL);
++		synchronize_net();
++		WRITE_ONCE(dev->pon_link_priv, NULL);
++	}
++	rtnl_unlock();
++}
++EXPORT_SYMBOL_GPL(airoha_eth_pon_unregister_controller);
++
+ static const struct ethtool_ops airoha_ethtool_ops = {
+ 	.get_drvinfo		= airoha_ethtool_get_drvinfo,
+ 	.get_eth_mac_stats      = airoha_ethtool_get_mac_stats,
+@@ -4106,6 +4572,8 @@ static int airoha_setup_phylink(struct net_device *netdev)
+ 	return 0;
+ }
+ 
++static void airoha_pon_cleanup_flows(struct airoha_gdm_dev *dev);
++
+ static int airoha_alloc_gdm_device(struct airoha_eth *eth,
+ 				   struct airoha_gdm_port *port,
+ 				   int nbq, struct device_node *np)
+@@ -4161,6 +4629,7 @@ static int airoha_alloc_gdm_device(struct airoha_eth *eth,
+ 
+ 	netdev->dev.of_node = of_node_get(np);
+ 	dev = netdev_priv(netdev);
++	mutex_init(&dev->pon_lock);
+ 	u64_stats_init(&dev->stats.syncp);
+ 	for (i = 0; i < ARRAY_SIZE(dev->txq_lock); i++)
+ 		spin_lock_init(&dev->txq_lock[i]);
+@@ -4414,6 +4883,7 @@ error_napi_stop:
+ 			netdev = netdev_from_priv(dev);
+ 			if (netdev->reg_state == NETREG_REGISTERED)
+ 				unregister_netdev(netdev);
++			airoha_pon_cleanup_flows(dev);
+ 			if (dev->phylink)
+ 				phylink_destroy(dev->phylink);
+ 			of_node_put(netdev->dev.of_node);
+@@ -4454,6 +4924,7 @@ static void airoha_remove(struct platform_device *pdev)
+ 
+ 			netdev = netdev_from_priv(dev);
+ 			unregister_netdev(netdev);
++			airoha_pon_cleanup_flows(dev);
+ 			if (dev->phylink)
+ 				phylink_destroy(dev->phylink);
+ 			of_node_put(netdev->dev.of_node);
+diff --git a/drivers/net/ethernet/airoha/airoha_eth.h b/drivers/net/ethernet/airoha/airoha_eth.h
+index d2840e0..5ded4d0 100644
+--- a/drivers/net/ethernet/airoha/airoha_eth.h
++++ b/drivers/net/ethernet/airoha/airoha_eth.h
+@@ -13,6 +13,7 @@
+ #include <linux/iopoll.h>
+ #include <linux/kernel.h>
+ #include <linux/netdevice.h>
++#include <linux/mutex.h>
+ #include <linux/reset.h>
+ #include <linux/soc/airoha/airoha_offload.h>
+ #include <net/dsa.h>
+@@ -653,6 +654,8 @@ struct airoha_gdm_dev {
+ 	unsigned long flags;
+ 	int nbq;
+ 
++	struct mutex pon_lock;
++	bool pon_stopping;
+ 	u32 pon_qdma_tag;
+ 	struct airoha_pon_flow_table __rcu *pon_flow_table;
+ 	const struct airoha_pon_link_ops *pon_link_ops;
+diff --git a/include/linux/airoha-eth.h b/include/linux/airoha-eth.h
+index 1e35693..2fbdc95 100644
+--- a/include/linux/airoha-eth.h
++++ b/include/linux/airoha-eth.h
+@@ -78,8 +78,11 @@ struct airoha_pon_link_ops {
+ 	/* NAPI/RCU context; must not sleep and takes skb ownership on return. */
+ 	void (*rx_control)(void *priv, struct sk_buff *skb,
+ 			   const struct airoha_pon_ctrl_rx_info *info);
+-	/* NAPI/RCU context; must not sleep while waking control TX queues. */
+-	void (*wake_control_tx)(void *priv);
++	/*
++	 * NAPI/RCU context; must not sleep. Called for each recovered QDMA
++	 * ring and must wake stopped control-netdev queues mapped to that ring.
++	 */
++	void (*wake_control_tx)(void *priv, unsigned int qid);
+ };
+ 
+ /* Configure the T-CONT and GEM Port-ID mapping used by QDMA TX descriptors. */

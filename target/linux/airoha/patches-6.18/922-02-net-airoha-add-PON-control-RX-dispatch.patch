@@ -1,0 +1,166 @@
+From: xliuxu <xliuxu@gmail.com>
+Date: Tue, 6 Oct 2026 10:13:00 +0000
+Subject: [PATCH] net: airoha: dispatch PON control RX frames
+---
+diff --git a/drivers/net/ethernet/airoha/airoha_eth.c b/drivers/net/ethernet/airoha/airoha_eth.c
+index 0e22d3a..00f285b 100644
+--- a/drivers/net/ethernet/airoha/airoha_eth.c
++++ b/drivers/net/ethernet/airoha/airoha_eth.c
+@@ -880,6 +880,66 @@ static int airoha_qdma_lro_rx_skb(struct airoha_queue *q,
+ 	return 0;
+ }
+ 
++static void airoha_qdma_decode_pon_control(u32 msg0,
++					  struct airoha_pon_ctrl_rx_info *info)
++{
++	/* Translate QDMA fields into protocol-neutral control metadata. */
++	info->id = FIELD_GET(QDMA_ETH_RXMSG_GEM_MASK, msg0);
++	info->channel = FIELD_GET(QDMA_ETH_RXMSG_CHANNEL_MASK, msg0);
++	info->oam = !!(msg0 & QDMA_ETH_RXMSG_OAM_MASK);
++	info->no_mic = !!(msg0 & QDMA_ETH_RXMSG_NO_MIC_MASK);
++}
++
++static bool airoha_qdma_is_pon_control(struct airoha_gdm_dev *dev,
++				       u32 msg0)
++{
++	const struct airoha_pon_link_ops *ops;
++	struct airoha_pon_ctrl_rx_info info;
++	bool matched = false;
++	void *priv;
++
++	if (!test_bit(AIROHA_DEV_F_PON, &dev->flags))
++		return false;
++
++	airoha_qdma_decode_pon_control(msg0, &info);
++	if (info.oam)
++		return true;
++
++	/* The ITU-T path also matches the active OMCC ID for control frames. */
++	rcu_read_lock();
++	ops = smp_load_acquire(&dev->pon_link_ops);
++	priv = READ_ONCE(dev->pon_link_priv);
++	if (ops && ops->match_control && priv)
++		matched = ops->match_control(priv, &info);
++	rcu_read_unlock();
++
++	return matched;
++}
++
++static void airoha_qdma_dispatch_pon_control(struct airoha_gdm_dev *dev,
++					      struct net_device *netdev,
++					      struct sk_buff *skb, u32 msg0)
++{
++	const struct airoha_pon_link_ops *ops;
++	struct airoha_pon_ctrl_rx_info info;
++	void *priv;
++
++	/* AN7581 marks valid 44/48-byte OMCI PDUs as Ethernet runts. */
++	/* The control layer validates protocol, OMCC ID, length, and MIC status. */
++
++	airoha_qdma_decode_pon_control(msg0, &info);
++
++	/* RCU keeps controller private data alive through NAPI callbacks. */
++	rcu_read_lock();
++	ops = smp_load_acquire(&dev->pon_link_ops);
++	priv = READ_ONCE(dev->pon_link_priv);
++	if (ops && ops->rx_control && priv)
++		ops->rx_control(priv, skb, &info);
++	else
++		dev_kfree_skb(skb);
++	rcu_read_unlock();
++}
++
+ static int airoha_qdma_rx_process(struct airoha_queue *q, int budget)
+ {
+ 	enum dma_data_direction dir = page_pool_get_dma_dir(q->page_pool);
+@@ -889,9 +949,10 @@ static int airoha_qdma_rx_process(struct airoha_queue *q, int budget)
+ 	while (done < budget) {
+ 		struct airoha_queue_entry *e = &q->entry[q->tail];
+ 		struct airoha_qdma_desc *desc = &q->desc[q->tail];
+-		u32 hash, reason, msg1, desc_ctrl;
+-		struct airoha_gdm_dev *dev;
++		u32 hash, reason, msg0, msg1, desc_ctrl;
++		struct airoha_gdm_dev *dev = NULL;
+ 		struct net_device *netdev;
++		bool pon_control;
+ 		int data_len, len;
+ 		struct page *page;
+ 
+@@ -917,8 +978,56 @@ static int airoha_qdma_rx_process(struct airoha_queue *q, int budget)
+ 		if (IS_ERR(dev))
+ 			goto free_frag;
+ 
++		msg0 = le32_to_cpu(READ_ONCE(desc->msg0));
+ 		msg1 = le32_to_cpu(READ_ONCE(desc->msg1));
+ 		netdev = netdev_from_priv(dev);
++		pon_control = airoha_qdma_is_pon_control(dev, msg0);
++		if (test_bit(AIROHA_DEV_F_PON, &dev->flags)) {
++			u8 channel = FIELD_GET(QDMA_ETH_RXMSG_CHANNEL_MASK, msg0);
++
++			WRITE_ONCE(dev->pon_stats.last_rx_msg0, msg0);
++			WRITE_ONCE(dev->pon_stats.last_rx_msg1, msg1);
++			if (msg0 & QDMA_ETH_RXMSG_CRC_ERR_MASK)
++				atomic64_inc(&dev->pon_stats.rx_crc_errors);
++			if (msg0 & QDMA_ETH_RXMSG_RUNT_MASK)
++				atomic64_inc(&dev->pon_stats.rx_runt_frames);
++			if (msg0 & QDMA_ETH_RXMSG_LONG_MASK)
++				atomic64_inc(&dev->pon_stats.rx_long_frames);
++			if (pon_control) {
++				atomic64_inc(&dev->pon_stats.rx_control_packets);
++				atomic64_inc(&dev->pon_stats.rx_channel_packets[channel]);
++				if (!(msg0 & QDMA_ETH_RXMSG_OAM_MASK))
++					atomic64_inc(&dev->pon_stats.rx_control_fallback);
++			}
++		}
++		if (pon_control && !(msg0 & QDMA_ETH_RXMSG_OAM_MASK))
++			netdev_info_once(netdev,
++				"PON control RX matched active OMCC ID %u via protocol fallback\n",
++				(unsigned int)FIELD_GET(QDMA_ETH_RXMSG_GEM_MASK, msg0));
++		/* Build a separate skb while preserving an in-progress data fragment. */
++		/* The 2 KiB RX buffer covers baseline and extended OMCI PDUs. */
++		if (pon_control) {
++			struct sk_buff *skb;
++
++			skb = napi_build_skb(e->buf - AIROHA_RX_HEADROOM,
++					     q->buf_size);
++			if (!skb) {
++				atomic64_inc(&dev->pon_stats.rx_descriptors_dropped);
++				page_pool_put_full_page(q->page_pool, page, true);
++				continue;
++			}
++
++			skb_reserve(skb, AIROHA_RX_HEADROOM);
++			__skb_put(skb, len);
++			skb_mark_for_recycle(skb);
++			skb->dev = netdev;
++			skb_record_rx_queue(skb, qid);
++			skb->protocol = 0;
++
++			done++;
++			airoha_qdma_dispatch_pon_control(dev, netdev, skb, msg0);
++			continue;
++		}
+ 
+ 		if (!q->skb) { /* first buffer */
+ 			q->skb = napi_build_skb(e->buf - AIROHA_RX_HEADROOM,
+@@ -984,10 +1093,20 @@ static int airoha_qdma_rx_process(struct airoha_queue *q, int budget)
+ 					     false);
+ 
+ 		done++;
++		if (test_bit(AIROHA_DEV_F_PON, &dev->flags)) {
++			u8 channel = FIELD_GET(QDMA_ETH_RXMSG_CHANNEL_MASK, msg0);
++
++			atomic64_inc(&dev->pon_stats.rx_data_packets);
++			atomic64_inc(&dev->pon_stats.rx_packets_delivered);
++			atomic64_inc(&dev->pon_stats.rx_channel_packets[channel]);
++		}
+ 		napi_gro_receive(&q->napi, q->skb);
+ 		q->skb = NULL;
+ 		continue;
+ free_frag:
++		if (dev && !IS_ERR(dev) &&
++		    test_bit(AIROHA_DEV_F_PON, &dev->flags))
++			atomic64_inc(&dev->pon_stats.rx_descriptors_dropped);
+ 		if (q->skb) {
+ 			dev_kfree_skb(q->skb);
+ 			q->skb = NULL;

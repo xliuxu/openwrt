@@ -1,0 +1,111 @@
+From: xliuxu <xliuxu@gmail.com>
+Subject: [PATCH] dt-bindings: net: document Airoha AN7581 xPON MAC
+
+Document the resources and provider links consumed by the Airoha xPON MAC
+platform driver. Keep the binding at the schema level; board-specific MMIO
+addresses, interrupt specifiers, and provider choices belong in board DTS.
+---
+diff --git a/Documentation/devicetree/bindings/net/airoha,an7581-xpon.yaml b/Documentation/devicetree/bindings/net/airoha,an7581-xpon.yaml
+new file mode 100644
+index 0000000..160c2c7
+--- /dev/null
++++ b/Documentation/devicetree/bindings/net/airoha,an7581-xpon.yaml
+@@ -0,0 +1,98 @@
++# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
++%YAML 1.2
++---
++$id: http://devicetree.org/schemas/net/airoha,an7581-xpon.yaml#
++$schema: http://devicetree.org/meta-schemas/core.yaml#
++
++title: Airoha AN7581 xPON MAC controller
++
++maintainers:
++  - Lorenzo Bianconi <lorenzo@kernel.org>
++
++description: |
++  The Airoha xPON MAC platform device provides XG-PON and EPON MAC register
++  banks and the digital PON PHY. The driver connects it to a PCS, an optical
++  frontend provider, and the PON data-path Ethernet MAC through phandles.
++
++properties:
++  compatible:
++    enum:
++      - airoha,an7581-xpon-mac
++      - airoha,an7583-xpon-mac
++
++  reg:
++    minItems: 3
++    maxItems: 3
++    items:
++      - description: XG-PON MAC register region
++      - description: EPON MAC register region
++      - description: Digital PON PHY register region
++
++  reg-names:
++    items:
++      - const: xgpon
++      - const: epon
++      - const: pon-phy
++
++  interrupts:
++    minItems: 2
++    maxItems: 2
++
++  interrupt-names:
++    items:
++      - const: mac
++      - const: phy
++
++  airoha,scu:
++    $ref: /schemas/types.yaml#/definitions/phandle
++    description: Phandle to the Airoha SCU syscon regmap provider.
++
++  pcs-handle:
++    $ref: /schemas/types.yaml#/definitions/phandle-array
++    description: Phandle to the PCS provider used by the PON MAC.
++
++  optical-front-end:
++    $ref: /schemas/types.yaml#/definitions/phandle
++    description: Phandle to the registered Airoha optical frontend provider.
++
++  data-path:
++    $ref: /schemas/types.yaml#/definitions/phandle
++    description: |
++      Phandle to the Ethernet MAC node providing the PON GDM data path.
++      The driver resolves this node to the PON netdevice and configures it
++      through the Airoha Ethernet PON interface.
++
++  airoha,default-line-mode:
++    enum:
++      - gpon
++      - xgpon
++      - xgspon
++      - epon-1g
++      - epon-10g-1g
++      - epon-10g-10g
++    description: Default line mode selected by the controller driver.
++
++  nvmem-cells:
++    $ref: /schemas/types.yaml#/definitions/phandle-array
++    maxItems: 1
++    description: Optional NVMEM cell containing the default PON serial number.
++
++  nvmem-cell-names:
++    const: pon-serial
++
++required:
++  - compatible
++  - reg
++  - reg-names
++  - interrupts
++  - interrupt-names
++  - airoha,scu
++  - pcs-handle
++  - optical-front-end
++  - data-path
++
++dependencies:
++  nvmem-cells: [ nvmem-cell-names ]
++  nvmem-cell-names: [ nvmem-cells ]
++
++unevaluatedProperties: false

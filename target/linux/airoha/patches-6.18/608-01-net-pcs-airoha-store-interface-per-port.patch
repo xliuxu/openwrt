@@ -1,0 +1,55 @@
+From: Christian Marangi <ansuelsmth@gmail.com>
+Date: Tue, 1 Sep 2026 10:29:26 +0200
+Subject: [PATCH] net: pcs: airoha: store interface mode per PCS port
+
+Carry the per-port interface state from the upstream net-next v15 PCS
+series into the pinned 6.18 PCS baseline. The PON API added by 608 keeps
+its receive mode on the selected PCS port; the shared private object also
+backs providers with multiple PCS ports.
+
+Based-on: [PATCH net-next v15 11/12] net: pcs: airoha: add PCS driver for Airoha AN7581 SoC
+Message-Id: <20260901083001.8044-12-ansuelsmth@gmail.com>
+Signed-off-by: Christian Marangi <ansuelsmth@gmail.com>
+---
+diff --git a/drivers/net/pcs/airoha/pcs-airoha-common.c b/drivers/net/pcs/airoha/pcs-airoha-common.c
+index f6363d0..17f9622 100644
+--- a/drivers/net/pcs/airoha/pcs-airoha-common.c
++++ b/drivers/net/pcs/airoha/pcs-airoha-common.c
+@@ -504,7 +504,7 @@ static int airoha_pcs_config(struct phylink_pcs *pcs, unsigned int neg_mode,
+ 	int ret;
+ 
+ 	maps = &priv->maps[port->index];
+-	priv->interface = interface;
++	port->interface = interface;
+ 	data = priv->data;
+ 
+ 	/* Apply Analog and Digital configuration for PCS */
+@@ -714,7 +714,7 @@ static void airoha_pcs_an_restart(struct phylink_pcs *pcs)
+ 
+ 	maps = &priv->maps[port->index];
+ 
+-	switch (priv->interface) {
++	switch (port->interface) {
+ 	case PHY_INTERFACE_MODE_SGMII:
+ 	case PHY_INTERFACE_MODE_1000BASEX:
+ 	case PHY_INTERFACE_MODE_2500BASEX:
+diff --git a/drivers/net/pcs/airoha/pcs-airoha.h b/drivers/net/pcs/airoha/pcs-airoha.h
+index 59bbb4b..676572d 100644
+--- a/drivers/net/pcs/airoha/pcs-airoha.h
++++ b/drivers/net/pcs/airoha/pcs-airoha.h
+@@ -1642,7 +1642,6 @@ struct airoha_pcs_maps {
+ struct airoha_pcs_priv {
+ 	struct device *dev;
+ 	const struct airoha_pcs_match_data *data;
+-	phy_interface_t interface;
+ 
+ 	struct airoha_pcs_port *ports;
+ 
+@@ -1664,6 +1663,7 @@ struct airoha_pcs_priv {
+ 
+ struct airoha_pcs_port {
+ 	struct airoha_pcs_priv *priv;
++	phy_interface_t interface;
+ 	int index;
+ 
+ 	struct phylink_pcs pcs;
