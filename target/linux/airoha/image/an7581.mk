@@ -226,3 +226,36 @@ define Device/quantum_q1000k-ubi
   SOC := an7581
 endef
 TARGET_DEVICES += quantum_q1000k-ubi
+
+define Device/znxt_zn504xg-d
+  DEVICE_VENDOR := ZNXT
+  DEVICE_MODEL := ZN504XG-D
+  DEVICE_DTS := an7581-znxt-zn504xg-d
+  DEVICE_PACKAGES := kmod-gpio-button-hotplug kmod-leds-gpio \
+	kmod-phy-airoha-en8811h kmod-usb-ledtrig-usbport kmod-usb3
+  # Keep the kernel above the Ethernet DMA and NPU reserved regions.
+  KERNEL_LOADADDR := 0x8a000000
+  KERNEL_INITRAMFS = kernel-bin | lzma | \
+	fit lzma $$(KDIR)/image-$$(DEVICE_DTS).dtb with-initrd | pad-to 128k
+  KERNEL_INITRAMFS_SUFFIX := -recovery.itb
+  IMAGES :=
+endef
+TARGET_DEVICES += znxt_zn504xg-d
+
+define Device/znxt_zn504xg-d-ubi
+  $(call Device/znxt_zn504xg-d)
+  DEVICE_VARIANT := (UBI)
+  DEVICE_DTS := an7581-znxt-zn504xg-d-ubi
+  DEVICE_PACKAGES += fitblk
+  UBINIZE_OPTS := -E 5
+  BLOCKSIZE := 128k
+  PAGESIZE := 2048
+  UBOOTENV_IN_UBI := 1
+  KERNEL_IN_UBI := 1
+  KERNEL := kernel-bin | gzip
+  IMAGES := sysupgrade.itb
+  IMAGE/sysupgrade.itb := append-kernel | \
+	fit gzip $$(KDIR)/image-$$(DEVICE_DTS).dtb external-static-with-rootfs | \
+	append-metadata
+endef
+TARGET_DEVICES += znxt_zn504xg-d-ubi

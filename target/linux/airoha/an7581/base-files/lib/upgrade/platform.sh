@@ -139,6 +139,7 @@ platform_check_image() {
 	case "$board" in
 	gemtek,xr1710g-ubi|\
 	nokia,xg-040g-md-ubi|\
+	znxt,zn504xg-d-ubi|\
 	quantum,q1000k-ubi)
 		fit_check_image "$1"
 		return $?
@@ -158,6 +159,7 @@ platform_do_upgrade() {
 	case "$board" in
 		gemtek,w1700k-ubi|\
 		nokia,xg-040g-md-ubi|\
+		znxt,zn504xg-d-ubi|\
 		quantum,q1000k-ubi)
 			fit_do_upgrade "$1"
 			;;
